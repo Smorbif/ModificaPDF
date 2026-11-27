@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -26,6 +25,28 @@ except ModuleNotFoundError as errore:
 
 from pdf_replacer import TestoPdf, aggiungi_testo, modifica_testo, parole_testo
 
+MARGINE_SUPERIORE = 20
+MARGINE_LATERALE = 24
+SPAZIO_TRA_PAGINE = 24
+DIMENSIONE_TESTO_NUOVO = 12
+COLORE_SELEZIONE = "#1687ff"
+
+
+def _font_tk(font_fallback: str, dimensione_px: float) -> tuple:
+    """Converte il font standard PDF (es. "hebo") in un font Tk di dimensione simile."""
+    famiglie = {"he": "Arial", "ti": "Times New Roman", "co": "Courier New"}
+    stile = font_fallback[2:]
+    font: list = [famiglie.get(font_fallback[:2], "Arial"), -max(8, round(dimensione_px))]
+    if stile in {"bo", "bi"}:
+        font.append("bold")
+    if stile in {"it", "bi"}:
+        font.append("italic")
+    return tuple(font)
+
+
+def _colore_hex(colore: tuple[float, float, float]) -> str:
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(componente * 255))) for componente in colore)
+
 
 class EditorPdf:
     def __init__(self, finestra: tk.Tk) -> None:
@@ -37,17 +58,24 @@ class EditorPdf:
 
         self.documento: pymupdf.Document | None = None
         self.percorso_originale: Path | None = None
-        self.pagina_corrente = 0
         self.modificato = False
         self.modalita = "modifica"
         self.zoom = 1.0
         self.scala_pagina = 1.0
-        self.origine_immagine = (24, 20)
-        self.testi_correnti: list[TestoPdf] = []
-        self.foto_pagina = None
+        # Per ogni pagina: [x, y, larghezza, altezza] in pixel del canvas.
+        self.disposizione: list[list[int]] = []
+        self.larghezza_contenuto = 0
+        self.altezza_contenuto = 0
+        self.immagini: dict[int, ImageTk.PhotoImage] = {}
+        self.parole: dict[int, list[TestoPdf]] = {}
+        self.editor: dict | None = None
+        self._editor_occupato = False
+        self._render_pianificato = False
 
         self._crea_interfaccia()
         self.finestra.after(100, self._mostra_istruzioni)
+
+    # ------------------------------------------------------------------ interfaccia
 
     def _crea_interfaccia(self) -> None:
         barra = ttk.Frame(self.finestra, padding=(10, 8))
@@ -55,10 +83,8 @@ class EditorPdf:
 
         ttk.Button(barra, text="Apri PDF…", command=self._apri_pdf).pack(side="left")
         ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=10)
-        ttk.Button(barra, text="‹ Pagina", command=lambda: self._cambia_pagina(-1)).pack(side="left")
         self.etichetta_pagina = ttk.Label(barra, text="Nessun PDF aperto", width=18, anchor="center")
         self.etichetta_pagina.pack(side="left", padx=5)
-        ttk.Button(barra, text="Pagina ›", command=lambda: self._cambia_pagina(1)).pack(side="left")
 
         ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(barra, text="−", width=3, command=lambda: self._cambia_zoom(0.85)).pack(side="left")
@@ -79,17 +105,23 @@ class EditorPdf:
         area.rowconfigure(0, weight=1)
         area.columnconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(area, background="#777777", highlightthickness=0)
-        barra_verticale = ttk.Scrollbar(area, orient="vertical", command=self.canvas.yview)
+        self.canvas = tk.Canvas(area, background="#777777", highlightthickness=0, yscrollincrement=40)
+        self.barra_verticale = ttk.Scrollbar(area, orient="vertical", command=self.canvas.yview)
         barra_orizzontale = ttk.Scrollbar(area, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(yscrollcommand=barra_verticale.set, xscrollcommand=barra_orizzontale.set)
+        self.canvas.configure(
+            yscrollcommand=self._scorrimento_cambiato,
+            xscrollcommand=barra_orizzontale.set,
+        )
         self.canvas.grid(row=0, column=0, sticky="nsew")
-        barra_verticale.grid(row=0, column=1, sticky="ns")
+        self.barra_verticale.grid(row=0, column=1, sticky="ns")
         barra_orizzontale.grid(row=1, column=0, sticky="ew")
         self.canvas.bind("<Button-1>", self._clic_canvas)
         self.canvas.bind("<Motion>", self._movimento_mouse)
         self.canvas.bind("<MouseWheel>", self._scroll_mouse)
+        self.canvas.bind("<Configure>", self._canvas_ridimensionato)
         self.canvas.bind("<Leave>", lambda _evento: self.canvas.delete("evidenzia"))
+        self.finestra.bind("<Prior>", lambda _evento: self.canvas.yview_scroll(-1, "pages"))
+        self.finestra.bind("<Next>", lambda _evento: self.canvas.yview_scroll(1, "pages"))
 
         self.stato = tk.StringVar(value="Apri un PDF. Clicca su una parola per modificarla.")
         ttk.Label(self.finestra, textvariable=self.stato, padding=(10, 6), anchor="w").pack(fill="x")
@@ -100,8 +132,9 @@ class EditorPdf:
             26,
             anchor="nw",
             fill="white",
-            text="Apri un PDF per visualizzarlo.\n\n"
-            "In modalità Modifica testo, clicca sulla parola da cambiare.\n"
+            text="Apri un PDF per visualizzarlo: le pagine scorrono una dopo l'altra.\n\n"
+            "In modalità Modifica testo, clicca una parola e riscrivila direttamente sulla pagina:\n"
+            "Invio conferma, Esc annulla.\n"
             "Usa Aggiungi testo per inserire testo in un punto della pagina.\n"
             "Le modifiche restano in memoria finché non salvi una copia.",
             font=("Segoe UI", 13),
@@ -114,6 +147,8 @@ class EditorPdf:
             "Modifiche non salvate",
             "Ci sono modifiche non salvate. Vuoi scartarle?",
         )
+
+    # ------------------------------------------------------------------ apertura
 
     def _apri_pdf(self) -> None:
         if not self._chiedi_di_scartare():
@@ -133,174 +168,349 @@ class EditorPdf:
             messagebox.showerror("Impossibile aprire il PDF", str(errore))
             return
 
-        if self.documento is not None:
-            self.documento.close()
-        self.documento = nuovo_documento
-        self.percorso_originale = Path(percorso)
-        self.pagina_corrente = 0
-        self.modificato = False
-        self.zoom = 1.0
-        self._disegna_pagina()
+        self._carica_documento(nuovo_documento, Path(percorso))
         self.stato.set(
             f"Aperto {self.percorso_originale.name}. Clicca su una parola per modificarla."
         )
 
-    def _cambia_pagina(self, spostamento: int) -> None:
-        if self.documento is None:
-            return
-        nuova_pagina = self.pagina_corrente + spostamento
-        if 0 <= nuova_pagina < len(self.documento):
-            self.pagina_corrente = nuova_pagina
-            self._disegna_pagina()
-            self.canvas.yview_moveto(0)
-            self.canvas.xview_moveto(0)
+    def _carica_documento(self, documento: pymupdf.Document, percorso: Path) -> None:
+        self._chiudi_editor()
+        if self.documento is not None:
+            self.documento.close()
+        self.documento = documento
+        self.percorso_originale = percorso
+        self.modificato = False
+        self.zoom = 1.0
+        self._disponi_pagine()
+        self.canvas.yview_moveto(0)
+        self.canvas.xview_moveto(0)
 
     def _cambia_zoom(self, fattore: float) -> None:
         if self.documento is None:
             return
+        frazione = self.canvas.yview()[0]
         self.zoom = min(2.2, max(0.55, self.zoom * fattore))
-        self._disegna_pagina()
+        self._disponi_pagine()
+        self.canvas.yview_moveto(frazione)
 
-    def _disegna_pagina(self) -> None:
+    # ------------------------------------------------------------------ disposizione e rendering
+
+    def _disponi_pagine(self) -> None:
+        """Dispone tutte le pagine una sotto l'altra e crea i segnaposto bianchi."""
         if self.documento is None:
             return
+        self._chiudi_editor()
         self.canvas.delete("all")
-        pagina = self.documento[self.pagina_corrente]
-        larghezza_canvas = max(self.canvas.winfo_width(), 820)
-        self.scala_pagina = min(1.5, (larghezza_canvas - 70) / pagina.rect.width) * self.zoom
-        self.scala_pagina = max(0.35, self.scala_pagina)
+        self.immagini.clear()
+        self.parole.clear()
 
+        dimensioni = [(pagina.rect.width, pagina.rect.height) for pagina in self.documento]
+        larghezza_massima = max(larghezza for larghezza, _ in dimensioni)
+        larghezza_canvas = max(self.canvas.winfo_width(), 820)
+        self.scala_pagina = max(0.35, min(1.5, (larghezza_canvas - 70) / larghezza_massima) * self.zoom)
+
+        self.disposizione = []
+        y = MARGINE_SUPERIORE
+        for indice, (larghezza, altezza) in enumerate(dimensioni):
+            larghezza_px = round(larghezza * self.scala_pagina)
+            altezza_px = round(altezza * self.scala_pagina)
+            self.disposizione.append([MARGINE_LATERALE, y, larghezza_px, altezza_px])
+            self.canvas.create_rectangle(
+                MARGINE_LATERALE,
+                y,
+                MARGINE_LATERALE + larghezza_px,
+                y + altezza_px,
+                fill="white",
+                outline="#4a4a4a",
+                tags=("pagina", f"pagina{indice}"),
+            )
+            y += altezza_px + SPAZIO_TRA_PAGINE
+        self.larghezza_contenuto = round(larghezza_massima * self.scala_pagina) + 2 * MARGINE_LATERALE
+        self.altezza_contenuto = y - SPAZIO_TRA_PAGINE + MARGINE_SUPERIORE
+        self._centra_pagine()
+        self._pianifica_render()
+
+    def _centra_pagine(self) -> None:
+        larghezza_vista = max(self.canvas.winfo_width(), self.larghezza_contenuto)
+        for indice, disposizione in enumerate(self.disposizione):
+            x_nuovo = (larghezza_vista - disposizione[2]) // 2
+            spostamento = x_nuovo - disposizione[0]
+            if spostamento:
+                self.canvas.move(f"pagina{indice}", spostamento, 0)
+                disposizione[0] = x_nuovo
+        self.canvas.configure(scrollregion=(0, 0, larghezza_vista, self.altezza_contenuto))
+
+    def _canvas_ridimensionato(self, _evento) -> None:
+        if self.documento is None:
+            return
+        self._centra_pagine()
+        self._pianifica_render()
+
+    def _scorrimento_cambiato(self, inizio: str, fine: str) -> None:
+        self.barra_verticale.set(inizio, fine)
+        self._pianifica_render()
+
+    def _pianifica_render(self) -> None:
+        if self._render_pianificato:
+            return
+        self._render_pianificato = True
+        self.canvas.after_idle(self._renderizza_visibili)
+
+    def _renderizza_visibili(self) -> None:
+        """Renderizza le pagine vicine alla zona visibile e libera quelle lontane."""
+        self._render_pianificato = False
+        if self.documento is None or not self.disposizione:
+            return
+        altezza_vista = max(self.canvas.winfo_height(), 1)
+        y_alto = self.canvas.canvasy(0)
+        y_basso = y_alto + altezza_vista
+        da_tenere: set[int] = set()
+        for indice, (_, y, _, altezza) in enumerate(self.disposizione):
+            if y + altezza < y_alto - 2 * altezza_vista or y > y_basso + 2 * altezza_vista:
+                continue
+            da_tenere.add(indice)
+            vicina = y + altezza >= y_alto - altezza_vista and y <= y_basso + altezza_vista
+            if vicina and indice not in self.immagini:
+                self._renderizza_pagina(indice)
+        for indice in list(self.immagini):
+            if indice not in da_tenere:
+                self.canvas.delete(f"immagine{indice}")
+                del self.immagini[indice]
+        self._aggiorna_etichetta_pagina(y_alto + altezza_vista / 2)
+
+    def _renderizza_pagina(self, indice: int) -> None:
+        pagina = self.documento[indice]
         pixmap = pagina.get_pixmap(
             matrix=pymupdf.Matrix(self.scala_pagina, self.scala_pagina),
             alpha=False,
         )
-        immagine = Image.open(io.BytesIO(pixmap.tobytes("png")))
-        self.foto_pagina = ImageTk.PhotoImage(immagine)
-        self.origine_immagine = (24, 20)
-        self.canvas.create_image(*self.origine_immagine, image=self.foto_pagina, anchor="nw")
-        self.canvas.configure(
-            scrollregion=(0, 0, pixmap.width + 48, pixmap.height + 40),
+        immagine = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+        foto = ImageTk.PhotoImage(immagine)
+        self.immagini[indice] = foto
+        x, y, _, _ = self.disposizione[indice]
+        self.canvas.create_image(
+            x, y, image=foto, anchor="nw", tags=("pagina", f"pagina{indice}", f"immagine{indice}")
         )
-        self.testi_correnti = parole_testo(self.documento, self.pagina_corrente)
-        self.etichetta_pagina.configure(
-            text=f"{self.pagina_corrente + 1} / {len(self.documento)}"
+        if self.editor is not None:
+            self.canvas.tag_raise(self.editor["id"])
+
+    def _invalida_pagina(self, indice: int) -> None:
+        self.parole.pop(indice, None)
+        if indice in self.immagini:
+            self.canvas.delete(f"immagine{indice}")
+            del self.immagini[indice]
+        self._pianifica_render()
+
+    def _aggiorna_etichetta_pagina(self, y_centro: float) -> None:
+        corrente = 0
+        for indice, (_, y, _, _) in enumerate(self.disposizione):
+            if y <= y_centro:
+                corrente = indice
+        self.etichetta_pagina.configure(text=f"Pagina {corrente + 1} di {len(self.disposizione)}")
+
+    # ------------------------------------------------------------------ coordinate e testo
+
+    def _posizione_pagina(self, evento) -> tuple[int, float, float] | None:
+        """Restituisce (indice pagina, x, y) in coordinate PDF del punto sotto il mouse."""
+        if self.documento is None:
+            return None
+        canvas_x = self.canvas.canvasx(evento.x)
+        canvas_y = self.canvas.canvasy(evento.y)
+        for indice, (x, y, larghezza, altezza) in enumerate(self.disposizione):
+            if x <= canvas_x <= x + larghezza and y <= canvas_y <= y + altezza:
+                return indice, (canvas_x - x) / self.scala_pagina, (canvas_y - y) / self.scala_pagina
+        return None
+
+    def _parole_pagina(self, indice: int) -> list[TestoPdf]:
+        if indice not in self.parole:
+            self.parole[indice] = parole_testo(self.documento, indice)
+        return self.parole[indice]
+
+    def _testo_sotto(self, indice: int, x: float, y: float) -> TestoPdf | None:
+        punto = pymupdf.Point(x, y)
+        for testo in self._parole_pagina(indice):
+            if testo.rect.contains(punto):
+                return testo
+        return None
+
+    def _rettangolo_canvas(self, indice: int, rect: pymupdf.Rect) -> tuple[float, float, float, float]:
+        x, y, _, _ = self.disposizione[indice]
+        scala = self.scala_pagina
+        return x + rect.x0 * scala, y + rect.y0 * scala, x + rect.x1 * scala, y + rect.y1 * scala
+
+    def _scroll_mouse(self, evento) -> None:
+        self.canvas.yview_scroll(int(round(-evento.delta / 40)), "units")
+
+    def _movimento_mouse(self, evento) -> None:
+        posizione = self._posizione_pagina(evento)
+        self.canvas.delete("evidenzia")
+        if posizione is None or self.modalita != "modifica":
+            self.canvas.configure(cursor="")
+            return
+        testo = self._testo_sotto(*posizione)
+        if testo is None:
+            self.canvas.configure(cursor="")
+            return
+        self.canvas.configure(cursor="hand2")
+        self.canvas.create_rectangle(
+            *self._rettangolo_canvas(posizione[0], testo.rect),
+            outline=COLORE_SELEZIONE,
+            width=2,
+            tags="evidenzia",
         )
 
+    def _clic_canvas(self, evento) -> None:
+        if self.editor is not None:
+            self._conferma_editor()
+            if self.editor is not None:
+                return
+        posizione = self._posizione_pagina(evento)
+        if posizione is None:
+            return
+        indice, x, y = posizione
+        if self.modalita == "aggiungi":
+            self._apri_editor(indice, punto=(x, y))
+            return
+        testo = self._testo_sotto(indice, x, y)
+        if testo is not None:
+            self._apri_editor(indice, bersaglio=testo)
+
     def _imposta_modalita(self, modalita: str) -> None:
+        self._conferma_editor()
         self.modalita = modalita
         if modalita == "modifica":
             self.stato.set("Clicca sulla parola da modificare.")
         else:
             self.stato.set("Clicca nel punto della pagina in cui vuoi aggiungere testo.")
 
-    def _coordinate_pagina(self, evento) -> tuple[float, float] | None:
-        if self.documento is None:
-            return None
-        canvas_x = self.canvas.canvasx(evento.x) - self.origine_immagine[0]
-        canvas_y = self.canvas.canvasy(evento.y) - self.origine_immagine[1]
-        pagina = self.documento[self.pagina_corrente]
-        x = canvas_x / self.scala_pagina
-        y = canvas_y / self.scala_pagina
-        if not (0 <= x <= pagina.rect.width and 0 <= y <= pagina.rect.height):
-            return None
-        return x, y
+    # ------------------------------------------------------------------ editor sulla pagina
 
-    def _testo_sotto(self, x: float, y: float) -> TestoPdf | None:
-        for testo in self.testi_correnti:
-            if testo.rect.contains(pymupdf.Point(x, y)):
-                return testo
-        return None
+    def _apri_editor(
+        self,
+        indice: int,
+        bersaglio: TestoPdf | None = None,
+        punto: tuple[float, float] | None = None,
+    ) -> None:
+        """Mostra una casella di testo sovrapposta alla parola (o al punto) scelto."""
+        self._chiudi_editor()
+        x_pagina, y_pagina, larghezza_pagina, _ = self.disposizione[indice]
+        scala = self.scala_pagina
+        if bersaglio is not None:
+            x = x_pagina + bersaglio.rect.x0 * scala - 2
+            y = y_pagina + bersaglio.rect.y0 * scala - 2
+            altezza = bersaglio.rect.height * scala + 4
+            spazio = bersaglio.origine[0] - bersaglio.rect.x0 + bersaglio.larghezza_massima
+            larghezza = max(bersaglio.rect.width, spazio) * scala + 6
+            font = _font_tk(bersaglio.font_fallback, bersaglio.dimensione * scala)
+            colore = _colore_hex(bersaglio.colore)
+            valore = bersaglio.testo
+        else:
+            dimensione = DIMENSIONE_TESTO_NUOVO * scala
+            x = x_pagina + punto[0] * scala - 2
+            y = y_pagina + punto[1] * scala - dimensione - 2
+            altezza = dimensione * 1.3 + 4
+            larghezza = max(80, min(260 * scala, x_pagina + larghezza_pagina - x - 8))
+            font = _font_tk("helv", dimensione)
+            colore = "#000000"
+            valore = ""
 
-    def _scroll_mouse(self, evento) -> None:
-        self.canvas.yview_scroll(int(-evento.delta / 120), "units")
-
-    def _movimento_mouse(self, evento) -> None:
-        coordinate = self._coordinate_pagina(evento)
-        self.canvas.delete("evidenzia")
-        if coordinate is None or self.modalita != "modifica":
-            self.canvas.configure(cursor="")
-            return
-        testo = self._testo_sotto(*coordinate)
-        if testo is None:
-            self.canvas.configure(cursor="")
-            return
-        self.canvas.configure(cursor="hand2")
-        x0 = self.origine_immagine[0] + testo.rect.x0 * self.scala_pagina
-        y0 = self.origine_immagine[1] + testo.rect.y0 * self.scala_pagina
-        x1 = self.origine_immagine[0] + testo.rect.x1 * self.scala_pagina
-        y1 = self.origine_immagine[1] + testo.rect.y1 * self.scala_pagina
-        self.canvas.create_rectangle(
-            x0, y0, x1, y1, outline="#1687ff", width=2, tags="evidenzia"
+        campo = tk.Entry(
+            self.canvas,
+            font=font,
+            foreground=colore,
+            background="white",
+            insertbackground=colore,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=2,
+            highlightcolor=COLORE_SELEZIONE,
+            highlightbackground=COLORE_SELEZIONE,
         )
-
-    def _clic_canvas(self, evento) -> None:
-        coordinate = self._coordinate_pagina(evento)
-        if coordinate is None:
-            return
-        if self.modalita == "aggiungi":
-            self._dialogo_testo("Aggiungi testo", "", coordinate)
-            return
-        testo = self._testo_sotto(*coordinate)
-        if testo is not None:
-            self._dialogo_testo("Modifica testo", testo.testo, testo)
-
-    def _dialogo_testo(self, titolo: str, testo_iniziale: str, bersaglio) -> None:
-        dialogo = tk.Toplevel(self.finestra)
-        dialogo.title(titolo)
-        dialogo.transient(self.finestra)
-        dialogo.grab_set()
-        dialogo.geometry("560x220")
-        dialogo.columnconfigure(0, weight=1)
-
-        descrizione = (
-            "Modifica il testo selezionato. La posizione, il font e la dimensione originali vengono mantenuti quando il PDF lo consente."
-            if isinstance(bersaglio, TestoPdf)
-            else "Scrivi il testo da inserire nel punto scelto."
+        campo.insert(0, valore)
+        campo.select_range(0, "end")
+        campo.icursor("end")
+        identificativo = self.canvas.create_window(
+            x,
+            y,
+            window=campo,
+            anchor="nw",
+            width=round(larghezza),
+            height=round(altezza),
+            tags=("pagina", f"pagina{indice}", "editor"),
         )
-        ttk.Label(dialogo, text=descrizione, padding=(12, 12)).grid(row=0, column=0, sticky="w")
-        campo = tk.Text(dialogo, height=4, wrap="word", font=("Segoe UI", 11))
-        campo.grid(row=1, column=0, sticky="nsew", padx=12)
-        campo.insert("1.0", testo_iniziale)
+        self.editor = {
+            "campo": campo,
+            "id": identificativo,
+            "pagina": indice,
+            "bersaglio": bersaglio,
+            "punto": punto,
+            "valore_iniziale": valore,
+        }
+        campo.bind("<Return>", lambda _evento: self._conferma_editor())
+        campo.bind("<KP_Enter>", lambda _evento: self._conferma_editor())
+        campo.bind("<Escape>", lambda _evento: self._chiudi_editor())
+        campo.bind("<FocusOut>", self._editor_perde_focus)
+        campo.bind("<MouseWheel>", self._scroll_mouse)
         campo.focus_set()
-        if testo_iniziale:
-            campo.tag_add("sel", "1.0", "end-1c")
+        self.canvas.delete("evidenzia")
+        self.stato.set("Scrivi il testo direttamente sulla pagina: Invio conferma, Esc annulla.")
 
-        pulsanti = ttk.Frame(dialogo, padding=12)
-        pulsanti.grid(row=2, column=0, sticky="e")
+    def _editor_perde_focus(self, _evento) -> None:
+        if self.editor is None or self._editor_occupato:
+            return
+        try:
+            focus = self.finestra.focus_get()
+        except (KeyError, tk.TclError):
+            focus = None
+        if focus is None:
+            # La finestra ha perso il focus (es. cambio applicazione): la casella resta aperta.
+            return
+        self._conferma_editor()
 
-        def applica() -> None:
-            testo = campo.get("1.0", "end-1c")
+    def _chiudi_editor(self) -> None:
+        if self.editor is None:
+            return
+        editor, self.editor = self.editor, None
+        self.canvas.delete(editor["id"])
+        editor["campo"].destroy()
+
+    def _conferma_editor(self) -> None:
+        """Applica il testo scritto nella casella sulla pagina; in caso di errore la lascia aperta."""
+        if self.editor is None or self._editor_occupato:
+            return
+        self._editor_occupato = True
+        try:
+            editor = self.editor
+            valore = editor["campo"].get()
+            bersaglio = editor["bersaglio"]
+            if valore == editor["valore_iniziale"] or (bersaglio is None and not valore.strip()):
+                self._chiudi_editor()
+                return
             try:
-                if isinstance(bersaglio, TestoPdf):
-                    nuovo_documento = modifica_testo(
-                        self.documento,
-                        self.pagina_corrente,
-                        bersaglio,
-                        testo,
-                    )
+                if bersaglio is not None:
+                    nuovo_documento = modifica_testo(self.documento, editor["pagina"], bersaglio, valore)
                 else:
-                    nuovo_documento = aggiungi_testo(
-                        self.documento,
-                        self.pagina_corrente,
-                        bersaglio,
-                        testo,
-                    )
+                    nuovo_documento = aggiungi_testo(self.documento, editor["pagina"], editor["punto"], valore)
             except Exception as errore:
-                messagebox.showerror("Modifica non applicata", str(errore), parent=dialogo)
+                messagebox.showerror("Modifica non applicata", str(errore), parent=self.finestra)
+                editor["campo"].focus_set()
                 return
 
             self.documento.close()
             self.documento = nuovo_documento
             self.modificato = True
-            dialogo.destroy()
-            self._disegna_pagina()
+            self._chiudi_editor()
+            self._invalida_pagina(editor["pagina"])
             self.stato.set("Modifica applicata. Usa «Salva copia…» per creare il PDF modificato.")
+        finally:
+            self._editor_occupato = False
 
-        ttk.Button(pulsanti, text="Annulla", command=dialogo.destroy).pack(side="right")
-        ttk.Button(pulsanti, text="Applica", command=applica).pack(side="right", padx=(0, 8))
-        dialogo.bind("<Control-Return>", lambda _evento: applica())
+    # ------------------------------------------------------------------ salvataggio e chiusura
 
     def _salva_copia(self) -> None:
+        self._conferma_editor()
+        if self.editor is not None:
+            return
         if self.documento is None or self.percorso_originale is None:
             messagebox.showinfo("Nessun PDF", "Apri prima un PDF.")
             return
@@ -334,6 +544,7 @@ class EditorPdf:
     def _chiudi(self) -> None:
         if not self._chiedi_di_scartare():
             return
+        self._chiudi_editor()
         if self.documento is not None:
             self.documento.close()
         self.finestra.destroy()
