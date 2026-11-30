@@ -30,6 +30,7 @@ MARGINE_LATERALE = 24
 SPAZIO_TRA_PAGINE = 24
 DIMENSIONE_TESTO_NUOVO = 12
 COLORE_SELEZIONE = "#1687ff"
+TOLLERANZA_CLIC_PX = 4
 
 
 def _font_tk(font_fallback: str, dimensione_px: float) -> tuple:
@@ -328,10 +329,23 @@ class EditorPdf:
 
     def _testo_sotto(self, indice: int, x: float, y: float) -> TestoPdf | None:
         punto = pymupdf.Point(x, y)
-        for testo in self._parole_pagina(indice):
+        parole = self._parole_pagina(indice)
+        # Il testo inserito con una modifica è in fondo all'elenco ed è disegnato sopra:
+        # si cerca dall'ultimo per dargli la precedenza.
+        for testo in reversed(parole):
             if testo.rect.contains(punto):
                 return testo
-        return None
+        # Tolleranza per il testo piccolo: la parola più vicina entro pochi pixel a schermo.
+        tolleranza = TOLLERANZA_CLIC_PX / self.scala_pagina
+        migliore, distanza_migliore = None, tolleranza
+        for testo in reversed(parole):
+            rect = testo.rect
+            dx = max(rect.x0 - x, 0.0, x - rect.x1)
+            dy = max(rect.y0 - y, 0.0, y - rect.y1)
+            distanza = (dx * dx + dy * dy) ** 0.5
+            if distanza <= distanza_migliore:
+                migliore, distanza_migliore = testo, distanza
+        return migliore
 
     def _rettangolo_canvas(self, indice: int, rect: pymupdf.Rect) -> tuple[float, float, float, float]:
         x, y, _, _ = self.disposizione[indice]
@@ -398,10 +412,13 @@ class EditorPdf:
         if bersaglio is not None:
             x = x_pagina + bersaglio.rect.x0 * scala - 2
             y = y_pagina + bersaglio.rect.y0 * scala - 2
-            altezza = bersaglio.rect.height * scala + 4
+            font = _font_tk(bersaglio.font_fallback, bersaglio.dimensione * scala)
+            # Il font Tk ha una dimensione minima: la casella deve poterlo contenere.
+            altezza_minima = abs(font[1]) * 1.35 + 4
+            altezza = max(bersaglio.rect.height * scala + 4, altezza_minima)
+            y -= (altezza - (bersaglio.rect.height * scala + 4)) / 2
             spazio = bersaglio.origine[0] - bersaglio.rect.x0 + bersaglio.larghezza_massima
             larghezza = max(bersaglio.rect.width, spazio) * scala + 6
-            font = _font_tk(bersaglio.font_fallback, bersaglio.dimensione * scala)
             colore = _colore_hex(bersaglio.colore)
             valore = bersaglio.testo
         else:
