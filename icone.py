@@ -120,13 +120,23 @@ def _disegna(nome: str, d: ImageDraw.ImageDraw, colore, spessore: int, scala: in
         _linee(d, [(14, 16), (18, 56), (46, 56), (50, 16)], colore, spessore, scala)
         _linee(d, [(27, 26), (27, 46)], colore, spessore, scala)
         _linee(d, [(37, 26), (37, 46)], colore, spessore, scala)
+    elif nome == "firma":
+        # Firma a mano su una riga.
+        punti = []
+        for i in range(0, 41):
+            t = i / 40
+            x = 8 + t * 46
+            y = 30 - 14 * math.sin(t * math.pi * 3) * (1 - t * 0.5)
+            punti.append((x, y))
+        _linee(d, punti, colore, spessore, scala)
+        _linee(d, [(6, 52), (58, 52)], colore, spessore, scala)
     elif nome == "colore":
         d.ellipse([8 * scala, 8 * scala, 56 * scala, 56 * scala], outline=colore, width=spessore)
     else:
         raise ValueError(f"Icona sconosciuta: {nome}")
 
 
-NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile", "annulla", "ripeti", "unisci", "su", "giu", "rimuovi", "elimina")
+NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile", "annulla", "ripeti", "unisci", "su", "giu", "rimuovi", "elimina", "firma")
 
 
 def crea_icona(nome: str, lato: int, colore: str = "#1f2328", spessore_px: float = 1.6) -> Image.Image:

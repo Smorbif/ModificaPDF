@@ -1,0 +1,10 @@
+Caratteri usati per generare la firma dal nome. Sono distribuiti con licenza
+SIL Open Font License 1.1 (vedi i file OFL_*.txt), che ne consente l'uso e la
+ridistribuzione insieme a questo programma.
+
+- Alex Brush            (OFL_alexbrush.txt)
+- Great Vibes           (OFL_greatvibes.txt)
+- Herr Von Muellerhoff  (OFL_herrvonmuellerhoff.txt)
+- Mrs Saint Delafield   (OFL_mrssaintdelafield.txt)
+
+Fonte: https://github.com/google/fonts

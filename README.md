@@ -50,6 +50,18 @@ Il riquadro sotto la barra ha due righe:
 - **Unisci** (o Ctrl+U) apre una finestra in cui aggiungere due o più PDF e metterli in ordine con *Sposta su* / *Sposta giù*. Il PDF già aperto, con le sue modifiche, è incluso. Il risultato si apre nell'editor come «PDF_unito.pdf»: puoi modificarlo e poi salvarlo con Ctrl+S.
 - Il pannello **Pagine** a sinistra mostra le miniature: clic per andare a una pagina, trascinala sopra o sotto le altre per spostarla (oppure usa ↑ / ↓), cestino per eliminarla. Funziona anche con i PDF uniti; ogni operazione si annulla con Ctrl+Z.
 
+## Firmare il documento
+
+Il pulsante **Firma** apre una finestra in cui creare la firma in tre modi:
+
+- **Scrivi il nome**: inserisci nome e cognome e scegli uno dei 4 stili corsivi (Elegante, Classica, A mano, Veloce);
+- **Disegna**: firma con il mouse (o la penna) nel riquadro;
+- **Carica immagine**: foto o scansione della firma su fondo chiaro, lo sfondo diventa trasparente.
+
+Scegli il colore (blu o nero), poi clicca sulla pagina nel punto in cui metterla, oppure trascina per sceglierne la dimensione. Con «Ricorda questa firma» la ritrovi già pronta la volta successiva.
+
+**Firma digitale con certificato** (facoltativa): spunta l'opzione, scegli il tuo certificato `.p12`/`.pfx` e inserisci la password. Dopo aver posizionato la firma, il PDF viene firmato digitalmente (PAdES, SHA-256) e salvato subito in un nuovo file: Acrobat Reader mostra chi l'ha firmato e segnala se il documento viene modificato in seguito. Per questo, dopo la firma digitale, il file non va più modificato. Le firme qualificate con smart card o chiavetta USB (CNS, token) non sono supportate: per quelle usa il software del tuo fornitore sul PDF salvato.
+
 ## Limiti
 
 - Per modificare il testo, clicca su una riga: tutta la riga diventa una casella. Se aggiungi lettere o parole, il resto della riga scorre a destra; grassetto, corsivo, colori e spaziatura originale delle parti non toccate restano com'erano. Il testo non va a capo da solo: se una riga diventa più lunga del margine destro della pagina, la modifica non viene applicata.
@@ -63,4 +75,4 @@ Il riquadro sotto la barra ha due righe:
 
 ## Dipendenza
 
-L'app usa PyMuPDF per visualizzare e modificare il PDF, Pillow per mostrare le pagine e disegnare le icone, e sv-ttk (tema Sun Valley, licenza MIT) per l'aspetto in stile Windows 11. PyMuPDF è distribuito con licenza AGPL oppure commerciale; verifica la licenza prima di ridistribuire l'applicazione. Consulta la [documentazione ufficiale PyMuPDF](https://pymupdf.readthedocs.io/en/latest/) e la relativa [pagina sulla licenza](https://pymupdf.readthedocs.io/en/latest/about.html).
+L'app usa PyMuPDF per visualizzare e modificare il PDF, Pillow per mostrare le pagine e disegnare le icone, sv-ttk (tema Sun Valley, licenza MIT) per l'aspetto in stile Windows 11 e pyHanko (licenza MIT) per la firma digitale. I caratteri corsivi per la firma (Alex Brush, Great Vibes, Herr Von Muellerhoff, Mrs Saint Delafield) sono distribuiti con licenza SIL Open Font License, vedi `assets/fonts`. PyMuPDF è distribuito con licenza AGPL oppure commerciale; verifica la licenza prima di ridistribuire l'applicazione. Consulta la [documentazione ufficiale PyMuPDF](https://pymupdf.readthedocs.io/en/latest/) e la relativa [pagina sulla licenza](https://pymupdf.readthedocs.io/en/latest/about.html).
