@@ -52,4 +52,4 @@ Il riquadro sotto la barra ha due righe:
 
 ## Dipendenza
 
-L'app usa PyMuPDF per visualizzare e modificare il PDF e Pillow per mostrare le pagine. PyMuPDF è distribuito con licenza AGPL oppure commerciale; verifica la licenza prima di ridistribuire l'applicazione. Consulta la [documentazione ufficiale PyMuPDF](https://pymupdf.readthedocs.io/en/latest/) e la relativa [pagina sulla licenza](https://pymupdf.readthedocs.io/en/latest/about.html).
+L'app usa PyMuPDF per visualizzare e modificare il PDF, Pillow per mostrare le pagine e disegnare le icone, e sv-ttk (tema Sun Valley, licenza MIT) per l'aspetto in stile Windows 11. PyMuPDF è distribuito con licenza AGPL oppure commerciale; verifica la licenza prima di ridistribuire l'applicazione. Consulta la [documentazione ufficiale PyMuPDF](https://pymupdf.readthedocs.io/en/latest/) e la relativa [pagina sulla licenza](https://pymupdf.readthedocs.io/en/latest/about.html).

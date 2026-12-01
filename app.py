@@ -13,8 +13,13 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 try:
+    import sv_ttk
+except ModuleNotFoundError:  # il tema è facoltativo: senza, l'app usa un tema ttk standard
+    sv_ttk = None
+
+try:
     import pymupdf
-    from PIL import Image, ImageTk
+    from PIL import Image, ImageDraw, ImageTk
 except ModuleNotFoundError as errore:
     if errore.name not in {"pymupdf", "PIL"}:
         raise
@@ -29,6 +34,7 @@ except ModuleNotFoundError as errore:
     finestra_errore.destroy()
     raise SystemExit(1)
 
+from icone import crea_icona
 from pdf_replacer import (
     FAMIGLIE_STANDARD,
     StileTesto,
@@ -43,11 +49,12 @@ MARGINE_SUPERIORE = 20
 MARGINE_LATERALE = 24
 SPAZIO_TRA_PAGINE = 24
 COLORE_SELEZIONE = "#1687ff"
-COLORE_SFONDO = "#f3f4f6"
-COLORE_BARRA = "#fbfbfc"
+COLORE_ACCENTO = "#005fb8"
+COLORE_SFONDO = "#f3f3f3"
+COLORE_BARRA = "#fafafa"
 COLORE_BORDO = "#d5d9e0"
-COLORE_INFO = "#eef3fa"
-COLORE_AREA = "#8a9099"
+COLORE_INFO = "#fafafa"
+COLORE_AREA = "#e6e8eb"
 COLORE_TESTO = "#1f2328"
 COLORE_TESTO_SECONDARIO = "#5b6370"
 TOLLERANZA_CLIC_PX = 4
@@ -67,6 +74,42 @@ def _font_tk(font_fallback: str, dimensione_px: float) -> tuple:
 
 def _colore_hex(colore: tuple[float, float, float]) -> str:
     return "#%02x%02x%02x" % tuple(max(0, min(255, round(componente * 255))) for componente in colore)
+
+
+class Suggerimento:
+    """Piccolo riquadro di aiuto che compare tenendo il mouse su un controllo."""
+
+    def __init__(self, widget: tk.Widget, testo: str, ritardo_ms: int = 600) -> None:
+        self.widget, self.testo, self.ritardo_ms = widget, testo, ritardo_ms
+        self._attesa: str | None = None
+        self._finestra: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._pianifica, add="+")
+        widget.bind("<Leave>", self._nascondi, add="+")
+        widget.bind("<ButtonPress>", self._nascondi, add="+")
+
+    def _pianifica(self, _evento=None) -> None:
+        self._nascondi()
+        self._attesa = self.widget.after(self.ritardo_ms, self._mostra)
+
+    def _mostra(self) -> None:
+        self._attesa = None
+        x = self.widget.winfo_rootx() + 4
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self._finestra = finestra = tk.Toplevel(self.widget)
+        finestra.wm_overrideredirect(True)
+        finestra.wm_geometry(f"+{x}+{y}")
+        cornice = tk.Frame(finestra, background=COLORE_BORDO, padx=1, pady=1)
+        cornice.pack()
+        tk.Label(cornice, text=self.testo, justify="left", background="#ffffff", foreground=COLORE_TESTO,
+                 padx=8, pady=4, font=("Segoe UI", 9)).pack()
+
+    def _nascondi(self, _evento=None) -> None:
+        if self._attesa is not None:
+            self.widget.after_cancel(self._attesa)
+            self._attesa = None
+        if self._finestra is not None:
+            self._finestra.destroy()
+            self._finestra = None
 
 
 class EditorPdf:
@@ -105,125 +148,176 @@ class EditorPdf:
     # ------------------------------------------------------------------ interfaccia
 
     def _imposta_stile(self) -> None:
-        """Tema chiaro e uniforme per barra, pulsanti e riquadri."""
+        """Tema in stile Windows 11 (Sun Valley) con caratteri e icone del sistema."""
         stile = ttk.Style(self.finestra)
-        if "clam" in stile.theme_names():
+        if sv_ttk is not None:
+            sv_ttk.set_theme("light", self.finestra)
+        elif "clam" in stile.theme_names():
             stile.theme_use("clam")
-        famiglia = "Segoe UI" if "Segoe UI" in tkfont.families(self.finestra) else "TkDefaultFont"
+        famiglie = set(tkfont.families(self.finestra))
+        famiglia = next((f for f in ("Segoe UI Variable Text", "Segoe UI", "Inter") if f in famiglie), "TkDefaultFont")
         self.font_ui = (famiglia, 10)
         self.font_ui_grassetto = (famiglia, 10, "bold")
+        self.font_titolo = (famiglia, 9, "bold")
+        # Fattore per gli schermi ad alta risoluzione (100% = 96 dpi).
+        self.scala_ui = max(1.0, self.finestra.winfo_fpixels("1i") / 96)
         self.finestra.configure(background=COLORE_SFONDO)
         self.finestra.option_add("*Menu.font", self.font_ui)
+        self.finestra.option_add("*TCombobox*Listbox.font", self.font_ui)
 
-        stile.configure(".", font=self.font_ui, background=COLORE_SFONDO)
+        stile.configure(".", font=self.font_ui)
         stile.configure("Barra.TFrame", background=COLORE_BARRA)
         stile.configure("Barra.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO)
-        stile.configure("Gruppo.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO, font=(famiglia, 8))
-        stile.configure("Barra.TSeparator", background=COLORE_BORDO)
-
-        comune = {"padding": (10, 5), "width": 0, "borderwidth": 1, "focuscolor": COLORE_BARRA, "relief": "flat"}
-        stile.configure("Strumento.TButton", background=COLORE_BARRA, bordercolor=COLORE_BARRA,
-                        lightcolor=COLORE_BARRA, darkcolor=COLORE_BARRA, foreground=COLORE_TESTO, **comune)
-        stile.map("Strumento.TButton",
-                  background=[("pressed", "#d6dbe3"), ("active", "#e8ecf2")],
-                  bordercolor=[("active", COLORE_BORDO)])
-        stile.configure("Attivo.TButton", background="#e3efff", bordercolor=COLORE_SELEZIONE,
-                        lightcolor="#e3efff", darkcolor="#e3efff", foreground="#0b5cc2", **comune)
-        stile.map("Attivo.TButton", background=[("pressed", "#cfe3ff"), ("active", "#d8e9ff")])
-        stile.configure("Primario.TButton", background=COLORE_SELEZIONE, bordercolor=COLORE_SELEZIONE,
-                        lightcolor=COLORE_SELEZIONE, darkcolor=COLORE_SELEZIONE, foreground="white",
-                        font=self.font_ui_grassetto, **comune)
-        stile.map("Primario.TButton", background=[("pressed", "#0b5cc2"), ("active", "#3a9bff")])
-        stile.configure("Zoom.TButton", padding=(6, 5), width=2, background=COLORE_BARRA, bordercolor=COLORE_BORDO,
-                        lightcolor=COLORE_BARRA, darkcolor=COLORE_BARRA, focuscolor=COLORE_BARRA)
-        stile.map("Zoom.TButton", background=[("pressed", "#d6dbe3"), ("active", "#e8ecf2")])
-
+        stile.configure("Pagina.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO)
+        stile.configure("Toolbutton", font=self.font_ui, padding=(8, 5))
+        stile.configure("Accent.TButton", font=self.font_ui_grassetto, padding=(14, 5))
+        stile.configure("Scheda.TFrame", background=COLORE_INFO)
         stile.configure("Info.TFrame", background=COLORE_INFO)
         stile.configure("Info.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO_SECONDARIO)
-        stile.configure("InfoTitolo.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO, font=self.font_ui_grassetto)
-        stile.configure("Info.TCheckbutton", background=COLORE_INFO, foreground=COLORE_TESTO, focuscolor=COLORE_INFO)
-        stile.map("Info.TCheckbutton", background=[("active", COLORE_INFO)])
+        stile.configure("InfoTitolo.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO_SECONDARIO,
+                        font=self.font_titolo)
         stile.configure("InfoValore.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO, font=self.font_ui_grassetto)
-        stile.configure("Stato.TFrame", background=COLORE_BARRA)
-        stile.configure("Stato.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO)
+        stile.configure("Info.TCheckbutton", background=COLORE_INFO)
+        stile.configure("Stato.TFrame", background=COLORE_SFONDO)
+        stile.configure("Stato.TLabel", background=COLORE_SFONDO, foreground=COLORE_TESTO_SECONDARIO)
 
-    def _crea_menu(self) -> None:
-        menu = tk.Menu(self.finestra)
-        menu_file = tk.Menu(menu, tearoff=False)
-        menu_file.add_command(label="Apri PDF…", accelerator="Ctrl+O", command=self._apri_pdf)
-        menu_file.add_separator()
-        menu_file.add_command(label="Salva", accelerator="Ctrl+S", command=self._scorciatoia_salva)
-        menu_file.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
-        menu_file.add_separator()
-        menu_file.add_command(label="Stampa…", accelerator="Ctrl+P", command=self._stampa)
-        menu_file.add_separator()
-        menu_file.add_command(label="Esci", command=self._chiudi)
-        menu.add_cascade(label="File", menu=menu_file)
+        lato = round(18 * self.scala_ui)
+        spessore = 1.45 * self.scala_ui
+        self.icone: dict[str, ImageTk.PhotoImage] = {}
+        for nome in ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro",
+                     "copia_stile"):
+            self.icone[nome] = ImageTk.PhotoImage(crea_icona(nome, lato, COLORE_TESTO, spessore))
+        self.icone["salva_bianca"] = ImageTk.PhotoImage(crea_icona("salva", lato, "#ffffff", spessore))
+        for nome in ("modifica", "aggiungi"):
+            self.icone[nome + "_attiva"] = ImageTk.PhotoImage(crea_icona(nome, lato, COLORE_ACCENTO, spessore))
 
-        menu_modifica = tk.Menu(menu, tearoff=False)
-        menu_modifica.add_radiobutton(label="Modifica testo", accelerator="Ctrl+E", variable=self.modalita_var,
-                                      value="modifica", command=lambda: self._imposta_modalita("modifica"))
-        menu_modifica.add_radiobutton(label="Aggiungi testo", accelerator="Ctrl+T", variable=self.modalita_var,
-                                      value="aggiungi", command=lambda: self._imposta_modalita("aggiungi"))
-        menu.add_cascade(label="Modifica", menu=menu_modifica)
+        # Pulsanti della modalità: sfondo arrotondato disegnato qui, azzurro quando la modalità è attiva.
+        def sfondo(colore: tuple[int, int, int, int]) -> ImageTk.PhotoImage:
+            lato_img = 4 * 24
+            immagine = Image.new("RGBA", (lato_img, lato_img), (0, 0, 0, 0))
+            ImageDraw.Draw(immagine).rounded_rectangle([0, 0, lato_img - 1, lato_img - 1], radius=4 * 5, fill=colore)
+            return ImageTk.PhotoImage(immagine.resize((24, 24), Image.LANCZOS))
 
-        menu_vista = tk.Menu(menu, tearoff=False)
-        menu_vista.add_command(label="Ingrandisci", accelerator="Ctrl++  /  Ctrl+rotella", command=lambda: self._cambia_zoom(1.18))
-        menu_vista.add_command(label="Riduci", accelerator="Ctrl+−", command=lambda: self._cambia_zoom(0.85))
-        menu_vista.add_command(label="Adatta alla larghezza", accelerator="Ctrl+0", command=self._zoom_adatta)
-        menu.add_cascade(label="Visualizza", menu=menu_vista)
-        self.finestra.configure(menu=menu)
+        self._sfondi_modalita = {
+            "normale": sfondo((0, 0, 0, 0)),
+            "sopra": sfondo((0, 0, 0, 14)),
+            "premuto": sfondo((0, 0, 0, 26)),
+            "attivo": sfondo((0, 95, 184, 32)),
+            "attivo_sopra": sfondo((0, 95, 184, 46)),
+        }
+        try:
+            stile.element_create(
+                "Modalita.background", "image", self._sfondi_modalita["normale"],
+                ("selected", "active", self._sfondi_modalita["attivo_sopra"]),
+                ("selected", self._sfondi_modalita["attivo"]),
+                ("pressed", self._sfondi_modalita["premuto"]),
+                ("active", self._sfondi_modalita["sopra"]),
+                border=6, sticky="nsew",
+            )
+        except tk.TclError:
+            pass  # elemento già creato (seconda finestra nello stesso processo)
+        stile.layout("Modalita.Toolbutton", [
+            ("Modalita.background", {"sticky": "nsew", "children": [
+                ("Toolbutton.padding", {"sticky": "nsew", "children": [
+                    ("Toolbutton.label", {"side": "left", "expand": 1}),
+                ]}),
+            ]}),
+        ])
+        stile.configure("Modalita.Toolbutton", padding=(10, 5), anchor="center", font=self.font_ui,
+                        foreground=COLORE_TESTO, background=COLORE_BARRA)
+        stile.map("Modalita.Toolbutton", foreground=[("selected", COLORE_ACCENTO)],
+                  background=[("selected", COLORE_BARRA), ("active", COLORE_BARRA)])
+
+    def _crea_menu_altro(self, genitore) -> ttk.Menubutton:
+        """Menu «⋯» con tutti i comandi e le scorciatoie (sostituisce la vecchia barra dei menu)."""
+        pulsante = ttk.Menubutton(genitore, image=self.icone["altro"], style="Toolbutton", direction="below")
+        menu = tk.Menu(pulsante, tearoff=False, font=self.font_ui, relief="flat", borderwidth=1,
+                       activebackground="#e5f1fb", activeforeground=COLORE_TESTO, background="#ffffff",
+                       foreground=COLORE_TESTO)
+        menu.add_command(label="Apri PDF…", accelerator="Ctrl+O", command=self._apri_pdf)
+        menu.add_command(label="Salva", accelerator="Ctrl+S", command=self._scorciatoia_salva)
+        menu.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
+        menu.add_command(label="Stampa…", accelerator="Ctrl+P", command=self._stampa)
+        menu.add_separator()
+        menu.add_radiobutton(label="Modifica testo", accelerator="Ctrl+E", variable=self.modalita_var,
+                             value="modifica", command=lambda: self._imposta_modalita("modifica"))
+        menu.add_radiobutton(label="Aggiungi testo", accelerator="Ctrl+T", variable=self.modalita_var,
+                             value="aggiungi", command=lambda: self._imposta_modalita("aggiungi"))
+        menu.add_separator()
+        menu.add_command(label="Ingrandisci", accelerator="Ctrl++", command=lambda: self._cambia_zoom(1.18))
+        menu.add_command(label="Riduci", accelerator="Ctrl+−", command=lambda: self._cambia_zoom(0.85))
+        menu.add_command(label="Adatta alla larghezza", accelerator="Ctrl+0", command=self._zoom_adatta)
+        menu.add_separator()
+        menu.add_command(label="Esci", command=self._chiudi)
+        pulsante.configure(menu=menu)
+        return pulsante
 
     def _crea_interfaccia(self) -> None:
         self._imposta_stile()
         self.modalita_var = tk.StringVar(value=self.modalita)
-        self._crea_menu()
+        self._crea_barra_strumenti()
+        self._crea_scheda_testo()
+        self._crea_area_pagine()
+        self._crea_scorciatoie()
+        self._mostra_info_font(None)
 
-        barra = ttk.Frame(self.finestra, style="Barra.TFrame", padding=(12, 8))
+    def _crea_barra_strumenti(self) -> None:
+        barra = ttk.Frame(self.finestra, style="Barra.TFrame", padding=(10, 6))
         barra.pack(fill="x")
 
         def separatore() -> None:
-            ttk.Separator(barra, orient="vertical", style="Barra.TSeparator").pack(side="left", fill="y", padx=12, pady=2)
+            ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=8, pady=4)
 
-        ttk.Button(barra, text="Apri…", style="Strumento.TButton", command=self._apri_pdf).pack(side="left")
-        self.pulsante_salva = ttk.Button(barra, text="Salva", style="Strumento.TButton", command=self._scorciatoia_salva)
-        self.pulsante_salva.pack(side="left", padx=(4, 0))
-        ttk.Button(barra, text="Stampa", style="Strumento.TButton", command=self._stampa).pack(side="left", padx=(4, 0))
+        def pulsante(testo: str, icona: str, comando, suggerimento: str | None = None) -> ttk.Button:
+            widget = ttk.Button(barra, text=testo, image=self.icone[icona], compound="left" if testo else "image",
+                                style="Toolbutton", command=comando)
+            widget.pack(side="left", padx=1)
+            if suggerimento:
+                Suggerimento(widget, suggerimento)
+            return widget
+
+        pulsante(" Apri", "apri", self._apri_pdf, "Apri un PDF (Ctrl+O)")
+        pulsante(" Salva", "salva", self._scorciatoia_salva, "Salva le modifiche (Ctrl+S)")
+        pulsante(" Stampa", "stampa", self._stampa, "Stampa (Ctrl+P)")
         separatore()
 
-        self.pulsante_modifica = ttk.Button(
-            barra, text="\u270e  Modifica testo", style="Attivo.TButton",
-            command=lambda: self._imposta_modalita("modifica"),
-        )
-        self.pulsante_modifica.pack(side="left")
-        self.pulsante_aggiungi = ttk.Button(
-            barra, text="\uff0b  Aggiungi testo", style="Strumento.TButton",
-            command=lambda: self._imposta_modalita("aggiungi"),
-        )
-        self.pulsante_aggiungi.pack(side="left", padx=(4, 0))
+        for valore, testo, icona, suggerimento in (
+            ("modifica", " Modifica testo", "modifica", "Clicca una parola per modificarla (Ctrl+E)"),
+            ("aggiungi", " Aggiungi testo", "aggiungi", "Clicca sulla pagina per scrivere testo nuovo (Ctrl+T)"),
+        ):
+            scelta = ttk.Radiobutton(barra, text=testo, compound="left", style="Modalita.Toolbutton",
+                                     image=(self.icone[icona], "selected", self.icone[icona + "_attiva"]),
+                                     variable=self.modalita_var, value=valore,
+                                     command=lambda v=valore: self._imposta_modalita(v))
+            scelta.pack(side="left", padx=1)
+            Suggerimento(scelta, suggerimento)
         separatore()
 
-        ttk.Button(barra, text="\u2212", style="Zoom.TButton", command=lambda: self._cambia_zoom(0.85)).pack(side="left")
-        self.etichetta_zoom = ttk.Label(barra, text="100%", width=6, anchor="center", style="Barra.TLabel")
+        pulsante("", "zoom_meno", lambda: self._cambia_zoom(0.85), "Riduci (Ctrl+− o Ctrl+rotella)")
+        self.etichetta_zoom = ttk.Label(barra, text="100%", width=5, anchor="center", style="Barra.TLabel")
         self.etichetta_zoom.pack(side="left")
-        ttk.Button(barra, text="+", style="Zoom.TButton", command=lambda: self._cambia_zoom(1.18)).pack(side="left")
-        separatore()
+        pulsante("", "zoom_piu", lambda: self._cambia_zoom(1.18), "Ingrandisci (Ctrl++ o Ctrl+rotella)")
+        pulsante("", "adatta", self._zoom_adatta, "Adatta alla larghezza (Ctrl+0)")
 
-        self.etichetta_pagina = ttk.Label(barra, text="Nessun PDF aperto", style="Barra.TLabel")
-        self.etichetta_pagina.pack(side="left")
-
-        ttk.Button(barra, text="Salva copia…", style="Primario.TButton", command=self._salva_copia).pack(side="right")
+        menu_altro = self._crea_menu_altro(barra)
+        menu_altro.pack(side="right", padx=(6, 0))
+        Suggerimento(menu_altro, "Altri comandi")
+        salva_copia = ttk.Button(barra, text=" Salva copia…", image=self.icone["salva_bianca"], compound="left",
+                                 style="Accent.TButton", command=self._salva_copia)
+        salva_copia.pack(side="right")
+        Suggerimento(salva_copia, "Salva una copia con nome (Ctrl+Maiusc+S)")
         tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
 
-        # Riquadro con le informazioni sul carattere del testo selezionato.
-        riquadro_font = ttk.Frame(self.finestra, style="Info.TFrame", padding=(14, 6))
-        riquadro_font.pack(fill="x")
-        riga_info = ttk.Frame(riquadro_font, style="Info.TFrame")
+    def _crea_scheda_testo(self) -> None:
+        """Scheda con il carattere del testo nel PDF e lo stile del testo da aggiungere."""
+        scheda = ttk.Frame(self.finestra, style="Scheda.TFrame", padding=(16, 8, 16, 10))
+        scheda.pack(fill="x")
         # Le etichette stanno in una colonna a sé, larga quanto la più lunga: così non vengono
         # mai tagliate o coperte, qualunque sia il carattere del sistema.
-        riquadro_font.columnconfigure(1, weight=1)
-        ttk.Label(riquadro_font, text="Testo nel PDF", style="InfoTitolo.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 14))
+        scheda.columnconfigure(1, weight=1)
+
+        ttk.Label(scheda, text="TESTO NEL PDF", style="InfoTitolo.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 16))
+        riga_info = ttk.Frame(scheda, style="Info.TFrame")
         riga_info.grid(row=0, column=1, sticky="ew")
         self.info_font = tk.StringVar()
         self.info_valori: dict[str, tk.StringVar] = {}
@@ -238,48 +332,61 @@ class EditorPdf:
             variabile = tk.StringVar()
             self.info_valori[chiave] = variabile
             ttk.Label(self.info_campi, textvariable=variabile, style="InfoValore.TLabel").pack(side="left", padx=(0, 22))
-        self._crea_riga_stile(riquadro_font)
-        tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
 
-    def _crea_riga_stile(self, contenitore: ttk.Frame) -> None:
-        """Controlli per scegliere font, dimensione, stile e colore del testo da aggiungere."""
-        self.riga_stile = ttk.Frame(contenitore, style="Info.TFrame")
-        self.riga_stile.grid(row=1, column=1, sticky="ew", pady=(6, 0))
-        ttk.Label(contenitore, text="Testo da aggiungere", style="InfoTitolo.TLabel").grid(
-            row=1, column=0, sticky="w", padx=(0, 14), pady=(6, 0))
+        ttk.Label(scheda, text="TESTO DA AGGIUNGERE", style="InfoTitolo.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 16), pady=(8, 0))
+        self.riga_stile = ttk.Frame(scheda, style="Info.TFrame")
+        self.riga_stile.grid(row=1, column=1, sticky="ew", pady=(8, 0))
 
         self.var_font = tk.StringVar(value="Helvetica")
-        self.combo_font = ttk.Combobox(self.riga_stile, textvariable=self.var_font, state="readonly", width=24,
+        self.combo_font = ttk.Combobox(self.riga_stile, textvariable=self.var_font, state="readonly", width=22,
                                        values=list(FAMIGLIE_STANDARD))
         self.combo_font.pack(side="left")
+        Suggerimento(self.combo_font, "Font del testo da aggiungere")
 
         self.var_dimensione = tk.StringVar(value="12")
-        ttk.Spinbox(self.riga_stile, from_=4, to=144, increment=0.5, width=5,
-                    textvariable=self.var_dimensione).pack(side="left", padx=(8, 2))
-        ttk.Label(self.riga_stile, text="pt", style="Info.TLabel").pack(side="left", padx=(0, 10))
+        dimensione = ttk.Spinbox(self.riga_stile, from_=4, to=144, increment=0.5, width=5,
+                                 textvariable=self.var_dimensione)
+        dimensione.pack(side="left", padx=(8, 4))
+        Suggerimento(dimensione, "Dimensione in punti")
+        ttk.Label(self.riga_stile, text="pt", style="Info.TLabel").pack(side="left", padx=(0, 12))
 
         self.var_grassetto = tk.BooleanVar(value=False)
         self.var_corsivo = tk.BooleanVar(value=False)
         self.check_grassetto = ttk.Checkbutton(self.riga_stile, text="Grassetto", variable=self.var_grassetto,
                                                style="Info.TCheckbutton")
-        self.check_grassetto.pack(side="left", padx=(0, 6))
+        self.check_grassetto.pack(side="left", padx=(0, 8))
         self.check_corsivo = ttk.Checkbutton(self.riga_stile, text="Corsivo", variable=self.var_corsivo,
                                              style="Info.TCheckbutton")
-        self.check_corsivo.pack(side="left", padx=(0, 10))
+        self.check_corsivo.pack(side="left", padx=(0, 12))
 
         self.colore_nuovo = "#000000"
-        ttk.Label(self.riga_stile, text="Colore", style="Info.TLabel").pack(side="left", padx=(0, 5))
-        self.pulsante_colore = tk.Frame(self.riga_stile, width=22, height=18, background=self.colore_nuovo,
-                                        highlightthickness=1, highlightbackground=COLORE_BORDO, cursor="hand2")
+        ttk.Label(self.riga_stile, text="Colore", style="Info.TLabel").pack(side="left", padx=(0, 6))
+        self.pulsante_colore = tk.Frame(self.riga_stile, width=round(24 * self.scala_ui), height=round(24 * self.scala_ui),
+                                        background=self.colore_nuovo, highlightthickness=2,
+                                        highlightbackground="#ffffff", cursor="hand2")
         self.pulsante_colore.pack(side="left", padx=(0, 14))
         self.pulsante_colore.bind("<Button-1>", lambda _evento: self._scegli_colore())
+        Suggerimento(self.pulsante_colore, "Scegli il colore")
 
-        ttk.Button(self.riga_stile, text="Copia stile dal testo", style="Strumento.TButton",
-                   command=self._copia_stile_ultimo).pack(side="left")
-        ttk.Label(self.riga_stile, text="(o tasto destro su un testo)", style="Info.TLabel").pack(side="left", padx=(6, 0))
+        copia = ttk.Button(self.riga_stile, text=" Copia stile", image=self.icone["copia_stile"],
+                           compound="left", command=self._copia_stile_ultimo)
+        copia.pack(side="left")
+        Suggerimento(copia, "Copia font, dimensione e colore dall'ultimo testo indicato.\n"
+                            "Puoi anche fare clic con il tasto destro su un testo del PDF.")
 
         for variabile in (self.var_font, self.var_dimensione, self.var_grassetto, self.var_corsivo):
             variabile.trace_add("write", lambda *_argomenti: self._stile_cambiato())
+        tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
+
+    def _crea_area_pagine(self) -> None:
+        self.stato = tk.StringVar(value="Apri un PDF. Clicca su una parola per modificarla.")
+        barra_stato = ttk.Frame(self.finestra, style="Stato.TFrame", padding=(14, 5))
+        barra_stato.pack(fill="x", side="bottom")
+        self.etichetta_pagina = ttk.Label(barra_stato, text="Nessun PDF aperto", style="Stato.TLabel")
+        self.etichetta_pagina.pack(side="right", padx=(16, 0))
+        ttk.Label(barra_stato, textvariable=self.stato, style="Stato.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x", side="bottom")
 
         area = ttk.Frame(self.finestra)
         area.pack(fill="both", expand=True)
@@ -302,6 +409,11 @@ class EditorPdf:
         self.canvas.bind("<Configure>", self._canvas_ridimensionato)
         self.canvas.bind("<Leave>", self._mouse_uscito)
         self.canvas.bind("<Button-3>", self._copia_stile_clic)
+        # Linux/X11 invia la rotella come Button-4/5.
+        self.canvas.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
+        self.canvas.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
+
+    def _crea_scorciatoie(self) -> None:
         self.finestra.bind("<Prior>", lambda _evento: self.canvas.yview_scroll(-1, "pages"))
         self.finestra.bind("<Next>", lambda _evento: self.canvas.yview_scroll(1, "pages"))
         for sequenza in ("<Control-s>", "<Control-S>"):
@@ -310,10 +422,6 @@ class EditorPdf:
             self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(1.18))
         for sequenza in ("<Control-minus>", "<Control-KP_Subtract>"):
             self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(0.85))
-        # Linux/X11 invia la rotella come Button-4/5.
-        self.canvas.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
-        self.canvas.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
-
         for sequenza in ("<Control-o>", "<Control-O>"):
             self.finestra.bind(sequenza, lambda _evento: self._apri_pdf())
         self.finestra.bind("<Control-Shift-S>", lambda _evento: self._salva_copia())
@@ -325,19 +433,12 @@ class EditorPdf:
         for sequenza in ("<Control-t>", "<Control-T>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("aggiungi"))
 
-        self.stato = tk.StringVar(value="Apri un PDF. Clicca su una parola per modificarla.")
-        barra_stato = ttk.Frame(self.finestra, style="Stato.TFrame", padding=(12, 4))
-        barra_stato.pack(fill="x", side="bottom", before=area)
-        ttk.Label(barra_stato, textvariable=self.stato, style="Stato.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
-        ttk.Label(barra_stato, text="Ctrl+rotella: zoom   ·   Ctrl+S: salva   ·   Ctrl+P: stampa", style="Stato.TLabel").pack(side="right")
-        self._mostra_info_font(None)
-
     def _mostra_istruzioni(self) -> None:
         self.canvas.create_text(
             24,
             26,
             anchor="nw",
-            fill="white",
+            fill=COLORE_TESTO_SECONDARIO,
             text="Apri un PDF per visualizzarlo: le pagine scorrono una dopo l'altra.\n\n"
             "In modalità Modifica testo, clicca una parola e riscrivila direttamente sulla pagina:\n"
             "Invio conferma, Esc annulla.\n"
@@ -459,13 +560,24 @@ class EditorPdf:
             larghezza_px = round(larghezza * self.scala_pagina)
             altezza_px = round(altezza * self.scala_pagina)
             self.disposizione.append([MARGINE_LATERALE, y, larghezza_px, altezza_px])
+            # Ombra morbida sotto la pagina (strati via via più chiari).
+            for distanza, colore in ((4, "#dfe1e5"), (3, "#d6d9de"), (2, "#cdd1d6"), (1, "#c3c7cd")):
+                self.canvas.create_rectangle(
+                    MARGINE_LATERALE - distanza + 1,
+                    y - distanza + 2,
+                    MARGINE_LATERALE + larghezza_px + distanza - 1,
+                    y + altezza_px + distanza + 1,
+                    fill=colore,
+                    outline="",
+                    tags=("pagina", f"pagina{indice}"),
+                )
             self.canvas.create_rectangle(
                 MARGINE_LATERALE,
                 y,
                 MARGINE_LATERALE + larghezza_px,
                 y + altezza_px,
                 fill="white",
-                outline="#4a4a4a",
+                outline="",
                 tags=("pagina", f"pagina{indice}"),
             )
             y += altezza_px + SPAZIO_TRA_PAGINE
@@ -782,8 +894,6 @@ class EditorPdf:
         self._conferma_editor()
         self.modalita = modalita
         self.modalita_var.set(modalita)
-        self.pulsante_modifica.configure(style="Attivo.TButton" if modalita == "modifica" else "Strumento.TButton")
-        self.pulsante_aggiungi.configure(style="Attivo.TButton" if modalita == "aggiungi" else "Strumento.TButton")
         if not messaggio:
             return
         if modalita == "modifica":
@@ -1083,6 +1193,16 @@ def main() -> None:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ModificaPDF.EditorPDF")
         except Exception:
             pass
+        try:
+            # Interfaccia nitida sugli schermi ad alta risoluzione (niente testo sfocato).
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
     finestra = tk.Tk()
     _imposta_icona(finestra)
     EditorPdf(finestra)
