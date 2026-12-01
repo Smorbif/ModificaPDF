@@ -22,6 +22,15 @@ class TestoPdf:
     fontbuffer: bytes | None
     larghezza_massima: float
     rotazione: int
+    nome_font: str = ""
+
+    @property
+    def grassetto(self) -> bool:
+        return self.font_fallback in {"hebo", "hebi", "tibo", "tibi", "cobo", "cobi"}
+
+    @property
+    def corsivo(self) -> bool:
+        return self.font_fallback in {"heit", "hebi", "tiit", "tibi", "coit", "cobi"}
 
 
 def _colore_rgb(valore: int) -> tuple[float, float, float]:
@@ -249,6 +258,7 @@ def parole_testo(doc: pymupdf.Document, indice_pagina: int) -> list[TestoPdf]:
                         larghezza_originale + 0.2,
                     ),
                     rotazione=rotazione,
+                    nome_font=re.sub(r"^[A-Z]{6}\+", "", nome_font),
                 ))
     return selezioni
 

@@ -60,6 +60,8 @@ class EditorPdf:
         self.documento: pymupdf.Document | None = None
         self.percorso_originale: Path | None = None
         self.modificato = False
+        # Copia su cui salva Ctrl+S dopo il primo «Salva copia…».
+        self.percorso_salvataggio: Path | None = None
         self.modalita = "modifica"
         self.zoom = 1.0
         self.scala_pagina = 1.0
@@ -101,6 +103,11 @@ class EditorPdf:
         self.pulsante_aggiungi.pack(side="left", padx=(5, 0))
         ttk.Button(barra, text="Salva copia…", command=self._salva_copia).pack(side="right")
 
+        riquadro_font = ttk.LabelFrame(self.finestra, text="Carattere", padding=(10, 4))
+        riquadro_font.pack(fill="x", padx=10, pady=(0, 6))
+        self.info_font = tk.StringVar(value="Seleziona o passa sopra a un testo per vederne il carattere.")
+        ttk.Label(riquadro_font, textvariable=self.info_font, anchor="w").pack(fill="x")
+
         area = ttk.Frame(self.finestra)
         area.pack(fill="both", expand=True, padx=10)
         area.rowconfigure(0, weight=1)
@@ -120,9 +127,18 @@ class EditorPdf:
         self.canvas.bind("<Motion>", self._movimento_mouse)
         self.canvas.bind("<MouseWheel>", self._scroll_mouse)
         self.canvas.bind("<Configure>", self._canvas_ridimensionato)
-        self.canvas.bind("<Leave>", lambda _evento: self.canvas.delete("evidenzia"))
+        self.canvas.bind("<Leave>", self._mouse_uscito)
         self.finestra.bind("<Prior>", lambda _evento: self.canvas.yview_scroll(-1, "pages"))
         self.finestra.bind("<Next>", lambda _evento: self.canvas.yview_scroll(1, "pages"))
+        for sequenza in ("<Control-s>", "<Control-S>"):
+            self.finestra.bind(sequenza, self._scorciatoia_salva)
+        for sequenza in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(1.18))
+        for sequenza in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(0.85))
+        # Linux/X11 invia la rotella come Button-4/5.
+        self.canvas.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
+        self.canvas.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
 
         self.stato = tk.StringVar(value="Apri un PDF. Clicca su una parola per modificarla.")
         ttk.Label(self.finestra, textvariable=self.stato, padding=(10, 6), anchor="w").pack(fill="x")
@@ -137,6 +153,7 @@ class EditorPdf:
             "In modalità Modifica testo, clicca una parola e riscrivila direttamente sulla pagina:\n"
             "Invio conferma, Esc annulla.\n"
             "Usa Aggiungi testo per inserire testo in un punto della pagina.\n"
+            "Ctrl + rotella del mouse: zoom.   Ctrl+S: salva.\n"
             "Le modifiche restano in memoria finché non salvi una copia.",
             font=("Segoe UI", 13),
         )
@@ -180,19 +197,51 @@ class EditorPdf:
             self.documento.close()
         self.documento = documento
         self.percorso_originale = percorso
+        self.percorso_salvataggio = None
         self.modificato = False
         self.zoom = 1.0
+        self._mostra_info_font(None)
         self._disponi_pagine()
         self.canvas.yview_moveto(0)
         self.canvas.xview_moveto(0)
 
-    def _cambia_zoom(self, fattore: float) -> None:
+    def _cambia_zoom(self, fattore: float, evento=None) -> None:
+        """Cambia lo zoom tenendo fermo il punto sotto il mouse (o il centro della vista)."""
         if self.documento is None:
             return
-        frazione = self.canvas.yview()[0]
-        self.zoom = min(2.2, max(0.55, self.zoom * fattore))
+        # Una casella aperta va confermata prima di ridisporre le pagine.
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        zoom_nuovo = min(4.0, max(0.3, self.zoom * fattore))
+        if abs(zoom_nuovo - self.zoom) < 1e-6:
+            return
+        if evento is not None:
+            schermo_x, schermo_y = evento.x, evento.y
+        else:
+            schermo_x, schermo_y = self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
+        canvas_x = self.canvas.canvasx(schermo_x)
+        canvas_y = self.canvas.canvasy(schermo_y)
+        # Punto di riferimento in coordinate PDF: pagina sotto il mouse, o la più vicina.
+        riferimento = None
+        for indice, (x, y, larghezza, altezza) in enumerate(self.disposizione):
+            if canvas_y <= y + altezza + SPAZIO_TRA_PAGINE or indice == len(self.disposizione) - 1:
+                riferimento = (indice, (canvas_x - x) / self.scala_pagina, (canvas_y - y) / self.scala_pagina)
+                break
+
+        self.zoom = zoom_nuovo
         self._disponi_pagine()
-        self.canvas.yview_moveto(frazione)
+        self.finestra.update_idletasks()
+        if riferimento is None:
+            return
+        indice, x_pdf, y_pdf = riferimento
+        x, y, _, _ = self.disposizione[indice]
+        nuovo_x = x + x_pdf * self.scala_pagina
+        nuovo_y = y + y_pdf * self.scala_pagina
+        larghezza_totale = max(self.canvas.winfo_width(), self.larghezza_contenuto)
+        self.canvas.xview_moveto(max(0.0, (nuovo_x - schermo_x) / larghezza_totale))
+        self.canvas.yview_moveto(max(0.0, (nuovo_y - schermo_y) / self.altezza_contenuto))
+        self._pianifica_render()
 
     # ------------------------------------------------------------------ disposizione e rendering
 
@@ -352,8 +401,37 @@ class EditorPdf:
         scala = self.scala_pagina
         return x + rect.x0 * scala, y + rect.y0 * scala, x + rect.x1 * scala, y + rect.y1 * scala
 
-    def _scroll_mouse(self, evento) -> None:
-        self.canvas.yview_scroll(int(round(-evento.delta / 40)), "units")
+    def _scroll_mouse(self, evento, delta: int | None = None) -> str:
+        delta = evento.delta if delta is None else delta
+        if evento.state & 0x0004:  # Ctrl premuto: zoom
+            self._cambia_zoom(1.1 if delta > 0 else 1 / 1.1, evento)
+        else:
+            self.canvas.yview_scroll(int(round(-delta / 40)), "units")
+        return "break"
+
+    def _mostra_info_font(self, testo: TestoPdf | None) -> None:
+        if testo is None:
+            if self.editor is not None and self.editor["bersaglio"] is not None:
+                testo = self.editor["bersaglio"]
+            else:
+                self.info_font.set("Seleziona o passa sopra a un testo per vederne il carattere.")
+                return
+        stile = []
+        if testo.grassetto:
+            stile.append("Grassetto")
+        if testo.corsivo:
+            stile.append("Corsivo")
+        self.info_font.set(
+            f"Font: {testo.nome_font or 'sconosciuto'}    |    "
+            f"Dimensione: {testo.dimensione:.1f} pt    |    "
+            f"Stile: {', '.join(stile) if stile else 'Normale'}    |    "
+            f"Colore: {_colore_hex(testo.colore)}    |    "
+            f"Testo: «{testo.testo}»"
+        )
+
+    def _mouse_uscito(self, _evento) -> None:
+        self.canvas.delete("evidenzia")
+        self._mostra_info_font(None)
 
     def _movimento_mouse(self, evento) -> None:
         posizione = self._posizione_pagina(evento)
@@ -362,6 +440,7 @@ class EditorPdf:
             self.canvas.configure(cursor="")
             return
         testo = self._testo_sotto(*posizione)
+        self._mostra_info_font(testo)
         if testo is None:
             self.canvas.configure(cursor="")
             return
@@ -468,8 +547,11 @@ class EditorPdf:
         campo.bind("<Escape>", lambda _evento: self._chiudi_editor())
         campo.bind("<FocusOut>", self._editor_perde_focus)
         campo.bind("<MouseWheel>", self._scroll_mouse)
+        campo.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
+        campo.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
         campo.focus_set()
         self.canvas.delete("evidenzia")
+        self._mostra_info_font(bersaglio)
         self.stato.set("Scrivi il testo direttamente sulla pagina: Invio conferma, Esc annulla.")
 
     def _editor_perde_focus(self, _evento) -> None:
@@ -490,6 +572,7 @@ class EditorPdf:
         editor, self.editor = self.editor, None
         self.canvas.delete(editor["id"])
         editor["campo"].destroy()
+        self._mostra_info_font(None)
 
     def _conferma_editor(self) -> None:
         """Applica il testo scritto nella casella sulla pagina; in caso di errore la lascia aperta."""
@@ -524,6 +607,32 @@ class EditorPdf:
 
     # ------------------------------------------------------------------ salvataggio e chiusura
 
+    def _scorciatoia_salva(self, _evento=None) -> str:
+        """Ctrl+S: la prima volta chiede dove salvare, poi aggiorna la stessa copia."""
+        self._conferma_editor()
+        if self.editor is not None:
+            return "break"
+        if self.documento is None:
+            return "break"
+        if self.percorso_salvataggio is None:
+            self._salva_copia()
+        else:
+            self._scrivi_pdf(self.percorso_salvataggio, conferma=False)
+        return "break"
+
+    def _scrivi_pdf(self, destinazione: Path, conferma: bool = True) -> bool:
+        try:
+            self.documento.save(str(destinazione), garbage=4, deflate=True)
+        except Exception as errore:
+            messagebox.showerror("Salvataggio non riuscito", str(errore))
+            return False
+        self.modificato = False
+        self.percorso_salvataggio = destinazione
+        self.stato.set(f"Copia salvata: {destinazione}   (Ctrl+S per aggiornarla)")
+        if conferma:
+            messagebox.showinfo("PDF salvato", f"Copia salvata in:\n{destinazione}")
+        return True
+
     def _salva_copia(self) -> None:
         self._conferma_editor()
         if self.editor is not None:
@@ -549,14 +658,7 @@ class EditorPdf:
             "Sovrascrivi il file?", f"Il file esiste già:\n{destinazione}\n\nVuoi sostituirlo?"
         ):
             return
-        try:
-            self.documento.save(str(destinazione), garbage=4, deflate=True)
-        except Exception as errore:
-            messagebox.showerror("Salvataggio non riuscito", str(errore))
-            return
-        self.modificato = False
-        self.stato.set(f"Copia salvata: {destinazione}")
-        messagebox.showinfo("PDF salvato", f"Copia salvata in:\n{destinazione}")
+        self._scrivi_pdf(destinazione)
 
     def _chiudi(self) -> None:
         if not self._chiedi_di_scartare():
