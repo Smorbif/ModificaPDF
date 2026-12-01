@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -54,6 +55,11 @@ from pdf_replacer import (
     modifica_testo,
     parole_testo,
     raddrizza_pagine,
+    FirmaPdf,
+    elimina_firma,
+    firme_pagina,
+    inserisci_firma,
+    sposta_firma,
     stile_da_testo,
 )
 
@@ -792,6 +798,9 @@ class EditorPdf:
         self.righe: dict[int, list[RigaPdf]] = {}
         # Selezione trascinando col mouse: {"pagina", "righe": [(RigaPdf, indici)]}.
         self.selezione: dict | None = None
+        # Firma grafica selezionata sulla pagina (si sposta, si ridimensiona, si elimina).
+        self.firma_selezionata: dict | None = None
+        self.firme: dict[int, list[FirmaPdf]] = {}
         self._trascina: dict | None = None
         self.editor: dict | None = None
         self._editor_occupato = False
@@ -1118,7 +1127,8 @@ class EditorPdf:
             self.finestra.bind(sequenza, self._incolla)
         for sequenza in ("<Delete>", "<BackSpace>"):
             self.finestra.bind(sequenza, self._elimina_selezione)
-        self.finestra.bind("<Escape>", lambda _evento: (self._annulla_selezione(), self._annulla_firma()))
+        self.finestra.bind("<Escape>", lambda _evento: (self._annulla_selezione(), self._annulla_firma(),
+                                                               self._deseleziona_firma()))
         for sequenza in ("<Control-e>", "<Control-E>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
         for sequenza in ("<Control-t>", "<Control-T>"):
@@ -1273,6 +1283,7 @@ class EditorPdf:
         self.immagini.clear()
         self.parole.clear()
         self.righe.clear()
+        self.firme.clear()
 
         dimensioni = [(pagina.rect.width, pagina.rect.height) for pagina in self.documento]
         larghezza_massima = max(larghezza for larghezza, _ in dimensioni)
@@ -1311,6 +1322,7 @@ class EditorPdf:
         self.etichetta_zoom.configure(text=f"{round(self.zoom * 100)}%")
         self.altezza_contenuto = y - SPAZIO_TRA_PAGINE + MARGINE_SUPERIORE
         self._centra_pagine()
+        self._disegna_firma_selezionata()
         self._pianifica_render()
 
     def _centra_pagine(self) -> None:
@@ -1380,6 +1392,8 @@ class EditorPdf:
     def _invalida_pagina(self, indice: int) -> None:
         self.parole.pop(indice, None)
         self.righe.pop(indice, None)
+        self.firme.pop(indice, None)
+        self._deseleziona_firma()
         self.pannello_pagine.aggiorna_pagina(indice)
         self._annulla_selezione()
         if indice in self.immagini:
@@ -1599,9 +1613,20 @@ class EditorPdf:
         posizione = self._posizione_pagina(evento)
         self.ultima_posizione = posizione
         self.canvas.delete("evidenzia")
+        if self._su_maniglia_firma(evento):
+            self.canvas.configure(cursor="bottom_right_corner")
+            return
         if posizione is None:
             self.canvas.configure(cursor="")
             self._mostra_info_font(None)
+            return
+        firma_sotto = self._firma_sotto(*posizione)
+        if firma_sotto is not None:
+            self.canvas.configure(cursor="fleur")
+            self._mostra_info_font(None)
+            if not self._e_firma_selezionata(posizione[0], firma_sotto):
+                self.canvas.create_rectangle(*self._rettangolo_canvas(posizione[0], firma_sotto.rect),
+                                             outline=COLORE_SELEZIONE, width=1, dash=(4, 2), tags="evidenzia")
             return
         testo = self._testo_sotto(*posizione)
         self._mostra_info_font(testo)
@@ -1653,12 +1678,33 @@ class EditorPdf:
         if self.firma_in_corso is not None:
             self._trascina = {"x": evento.x, "y": evento.y, "attivo": False, "firma": True}
             return
+        if self.editor is None:
+            # Firma già posizionata: clic per selezionarla, trascina per spostarla,
+            # maniglia in basso a destra per ridimensionarla.
+            if self._su_maniglia_firma(evento):
+                self._trascina = {"x": evento.x, "y": evento.y, "attivo": False, "sposta_firma": "ridimensiona"}
+                return
+            posizione = self._posizione_pagina(evento)
+            firma_sotto = self._firma_sotto(*posizione) if posizione is not None else None
+            if firma_sotto is not None:
+                self._annulla_selezione()
+                self._seleziona_firma(posizione[0], firma_sotto)
+                self._trascina = {"x": evento.x, "y": evento.y, "attivo": False, "sposta_firma": "sposta"}
+                return
+        self._deseleziona_firma()
         self._trascina = {"x": evento.x, "y": evento.y, "attivo": False}
 
     def _trascina_canvas(self, evento) -> None:
         if self.firma_in_corso is not None and self._trascina is not None:
             self._trascina["attivo"] = True
             self._anteprima_firma(evento, inizio=self._trascina)
+            return
+        if self._trascina is not None and "sposta_firma" in self._trascina:
+            inizio = self._trascina
+            if not inizio["attivo"] and abs(evento.x - inizio["x"]) + abs(evento.y - inizio["y"]) < 4:
+                return
+            inizio["attivo"] = True
+            self._anteprima_sposta_firma(evento, inizio)
             return
         if self._trascina is None or self.modalita != "modifica" or self.editor is not None:
             return
@@ -1678,6 +1724,10 @@ class EditorPdf:
         if self.firma_in_corso is not None:
             if inizio is not None:
                 self._posiziona_firma(evento, inizio if inizio["attivo"] else None)
+            return
+        if inizio is not None and "sposta_firma" in inizio:
+            if inizio["attivo"]:
+                self._applica_sposta_firma(evento, inizio)
             return
         self.canvas.delete("rettangolo_selezione")
         if inizio is None or not inizio["attivo"]:
@@ -1729,6 +1779,17 @@ class EditorPdf:
             self.canvas.delete("selezione")
 
     def _elimina_selezione(self, _evento=None) -> str | None:
+        if (self.firma_selezionata is not None and self.editor is None
+                and not self._focus_su_testo(self.finestra.focus_get())):
+            dati = self.firma_selezionata
+            try:
+                nuovo_documento = elimina_firma(self.documento, dati["pagina"], dati["firma"])
+            except Exception as errore:
+                messagebox.showerror("Firma non eliminata", str(errore), parent=self.finestra)
+                return "break"
+            self._sostituisci_documento(nuovo_documento, dati["pagina"])
+            self.stato.set("Firma eliminata. Ctrl+Z per annullare.")
+            return "break"
         if self.selezione is None or self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
             return None
         selezione = self.selezione
@@ -1956,6 +2017,8 @@ class EditorPdf:
         self.immagini.clear()
         self.parole.clear()
         self.righe.clear()
+        self.firme.clear()
+        self._deseleziona_firma()
         self.ultimo_testo = None
         self.pannello_pagine.ricostruisci()
         self._pianifica_render()
@@ -2259,16 +2322,141 @@ class EditorPdf:
         self.canvas.delete("anteprima_firma")
         self.canvas.configure(cursor="")
         try:
-            copia = pymupdf.open(stream=self.documento.tobytes(), filetype="pdf")
-            copia[indice].insert_image(rect, stream=dati["png"], keep_proportion=True, overlay=True)
+            copia, nuova = inserisci_firma(self.documento, indice, rect, dati["png"])
         except Exception as errore:
             messagebox.showerror("Firma non inserita", str(errore), parent=self.finestra)
             return
         self._sostituisci_documento(copia, indice)
         if dati["firmatario"] is None:
-            self.stato.set("Firma inserita. Puoi spostarla annullando con Ctrl+Z e riposizionandola; Ctrl+S per salvare.")
+            self._seleziona_firma(indice, nuova)
+            self.stato.set("Firma inserita: trascinala per spostarla, usa la maniglia in basso a destra per "
+                           "ridimensionarla, Canc per eliminarla. Ctrl+S per salvare.")
             return
         self._salva_firmato(dati)
+
+    # ------------------------------------------------------------------ firme già posizionate
+
+    LATO_MANIGLIA_PX = 10
+
+    def _firme_pagina(self, indice: int) -> list[FirmaPdf]:
+        if indice not in self.firme:
+            try:
+                self.firme[indice] = firme_pagina(self.documento, indice)
+            except Exception:
+                self.firme[indice] = []
+        return self.firme[indice]
+
+    def _firma_sotto(self, indice: int, x: float, y: float) -> FirmaPdf | None:
+        punto = pymupdf.Point(x, y)
+        for firma_pdf in reversed(self._firme_pagina(indice)):  # l'ultima inserita è sopra
+            if firma_pdf.rect.contains(punto):
+                return firma_pdf
+        return None
+
+    def _e_firma_selezionata(self, indice: int, firma_pdf: FirmaPdf) -> bool:
+        dati = self.firma_selezionata
+        return dati is not None and dati["pagina"] == indice and dati["firma"] == firma_pdf
+
+    def _seleziona_firma(self, indice: int, firma_pdf: FirmaPdf) -> None:
+        if self._e_firma_selezionata(indice, firma_pdf):
+            return
+        self.firma_selezionata = {"pagina": indice, "firma": firma_pdf, "immagine": None,
+                                  "foto": None, "foto_scala": None}
+        self._disegna_firma_selezionata()
+        self.canvas.focus_set()
+        self.stato.set("Firma selezionata: trascinala per spostarla, maniglia in basso a destra per "
+                       "ridimensionarla, Canc per eliminarla, Esc per deselezionarla.")
+
+    def _deseleziona_firma(self) -> None:
+        if self.firma_selezionata is not None:
+            self.firma_selezionata = None
+            self.canvas.delete("firma_selezionata")
+            self.canvas.delete("anteprima_sposta_firma")
+
+    def _disegna_firma_selezionata(self) -> None:
+        self.canvas.delete("firma_selezionata")
+        dati = self.firma_selezionata
+        if dati is None or dati["pagina"] >= len(self.disposizione):
+            return
+        x0, y0, x1, y1 = self._rettangolo_canvas(dati["pagina"], dati["firma"].rect)
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=COLORE_SELEZIONE, width=2, dash=(5, 3),
+                                     tags="firma_selezionata")
+        lato = self.LATO_MANIGLIA_PX * self.scala_ui / 2
+        self.canvas.create_rectangle(x1 - lato, y1 - lato, x1 + lato, y1 + lato, fill="white",
+                                     outline=COLORE_SELEZIONE, width=2, tags="firma_selezionata")
+
+    def _su_maniglia_firma(self, evento) -> bool:
+        dati = self.firma_selezionata
+        if dati is None or dati["pagina"] >= len(self.disposizione):
+            return False
+        _, _, x1, y1 = self._rettangolo_canvas(dati["pagina"], dati["firma"].rect)
+        lato = self.LATO_MANIGLIA_PX * self.scala_ui / 2 + 3
+        return (abs(self.canvas.canvasx(evento.x) - x1) <= lato
+                and abs(self.canvas.canvasy(evento.y) - y1) <= lato)
+
+    def _rettangolo_sposta_firma(self, evento, inizio) -> pymupdf.Rect:
+        dati = self.firma_selezionata
+        rect = dati["firma"].rect
+        dx = (evento.x - inizio["x"]) / self.scala_pagina
+        dy = (evento.y - inizio["y"]) / self.scala_pagina
+        pagina = self.documento[dati["pagina"]].rect
+        if inizio["sposta_firma"] == "ridimensiona":
+            rapporto = rect.height / max(rect.width, 0.1)
+            larghezza = max(20.0, rect.width + max(dx, dy / max(rapporto, 0.01)))
+            larghezza = min(larghezza, pagina.width - rect.x0, (pagina.height - rect.y0) / max(rapporto, 0.01))
+            return pymupdf.Rect(rect.x0, rect.y0, rect.x0 + larghezza, rect.y0 + larghezza * rapporto)
+        # Spostamento: la firma resta dentro la pagina.
+        dx = min(max(dx, -rect.x0), pagina.width - rect.x1)
+        dy = min(max(dy, -rect.y0), pagina.height - rect.y1)
+        return pymupdf.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 + dx, rect.y1 + dy)
+
+    def _anteprima_sposta_firma(self, evento, inizio) -> None:
+        dati = self.firma_selezionata
+        if dati is None:
+            return
+        self.canvas.delete("anteprima_sposta_firma")
+        rect = self._rettangolo_sposta_firma(evento, inizio)
+        x0, y0, x1, y1 = self._rettangolo_canvas(dati["pagina"], rect)
+        larghezza = max(1, round(x1 - x0))
+        altezza = max(1, round(y1 - y0))
+        if dati["immagine"] is None:
+            try:
+                pixmap = pymupdf.Pixmap(self.documento, dati["firma"].xref)
+                if not pixmap.alpha:
+                    tipo, valore = self.documento.xref_get_key(dati["firma"].xref, "SMask")
+                    if tipo == "xref":
+                        pixmap = pymupdf.Pixmap(pixmap, pymupdf.Pixmap(self.documento, int(valore.split()[0])))
+                dati["immagine"] = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGBA")
+            except Exception:
+                dati["immagine"] = False
+        if dati["immagine"]:
+            if dati["foto_scala"] != (larghezza, altezza):
+                dati["foto"] = ImageTk.PhotoImage(dati["immagine"].resize((larghezza, altezza), Image.LANCZOS))
+                dati["foto_scala"] = (larghezza, altezza)
+            self.canvas.create_image(x0, y0, image=dati["foto"], anchor="nw", tags="anteprima_sposta_firma")
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=COLORE_SELEZIONE, width=2, dash=(5, 3),
+                                     tags="anteprima_sposta_firma")
+
+    def _applica_sposta_firma(self, evento, inizio) -> None:
+        dati = self.firma_selezionata
+        self.canvas.delete("anteprima_sposta_firma")
+        if dati is None:
+            return
+        rect = self._rettangolo_sposta_firma(evento, inizio)
+        vecchio = dati["firma"].rect
+        if abs(rect.x0 - vecchio.x0) + abs(rect.y0 - vecchio.y0) + abs(rect.x1 - vecchio.x1) \
+                + abs(rect.y1 - vecchio.y1) < 0.5:
+            return
+        indice = dati["pagina"]
+        try:
+            nuovo_documento, nuova = sposta_firma(self.documento, indice, dati["firma"], rect)
+        except Exception as errore:
+            messagebox.showerror("Firma non spostata", str(errore), parent=self.finestra)
+            return
+        self._sostituisci_documento(nuovo_documento, indice)
+        self._seleziona_firma(indice, nuova)
+        azione = "ridimensionata" if inizio["sposta_firma"] == "ridimensiona" else "spostata"
+        self.stato.set(f"Firma {azione}. Ctrl+Z per annullare; Canc per eliminarla.")
 
     def _salva_firmato(self, dati: dict) -> None:
         """Firma digitalmente il PDF (ultimo passo) e lo salva subito su file."""

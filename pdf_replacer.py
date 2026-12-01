@@ -880,6 +880,119 @@ def _stream_aspetto(doc: pymupdf.Document, annotazione: int) -> list[int]:
     return [x for x in risultato if doc.xref_is_stream(x)]
 
 
+# ---------------------------------------------------------------------------- firme grafiche
+
+# Chiave privata scritta sull'immagine della firma: permette di riconoscerla in seguito
+# (anche dopo il salvataggio) per selezionarla, spostarla, ridimensionarla o eliminarla.
+CHIAVE_FIRMA = "EditorPDFFirma"
+
+
+@dataclass(frozen=True)
+class FirmaPdf:
+    xref: int
+    rect: pymupdf.Rect
+
+
+def inserisci_firma(doc: pymupdf.Document, indice_pagina: int, rect: pymupdf.Rect,
+                    immagine: bytes) -> tuple[pymupdf.Document, FirmaPdf]:
+    """Copia del documento con l'immagine della firma inserita (e marcata) nel rettangolo."""
+    copia = _copia_documento(doc)
+    pagina = copia[indice_pagina]
+    xref = pagina.insert_image(rect, stream=immagine, keep_proportion=True, overlay=True)
+    copia.xref_set_key(xref, CHIAVE_FIRMA, "true")
+    firme = [f for f in firme_pagina(copia, indice_pagina) if f.xref == xref]
+    vicina = min(firme, key=lambda f: _distanza_rect(f.rect, rect)) if firme else FirmaPdf(xref, rect)
+    return copia, vicina
+
+
+def _distanza_rect(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+    return abs(a.x0 - b.x0) + abs(a.y0 - b.y0) + abs(a.x1 - b.x1) + abs(a.y1 - b.y1)
+
+
+def _e_firma(doc: pymupdf.Document, xref: int) -> bool:
+    try:
+        return doc.xref_get_key(xref, CHIAVE_FIRMA)[1] == "true"
+    except Exception:
+        return False
+
+
+def _disegni_firme(doc: pymupdf.Document, indice_pagina: int):
+    """Ogni disegno di firma nel contenuto della pagina: (rect, xref, xref contenuto, inizio, fine, nome)."""
+    pagina = doc[indice_pagina]
+    nomi = {}
+    for voce in pagina.get_images(full=True):
+        if voce[9] == 0 and _e_firma(doc, voce[0]):  # solo immagini usate direttamente dalla pagina
+            nomi[voce[7]] = voce[0]
+    if not nomi:
+        return []
+    schema = re.compile(rb"q\s+((?:[-+]?[\d.]+\s+){6})cm\s*/([^\s/<>\[\]()]+)\s+Do\s*Q")
+    trasformazione = pagina.transformation_matrix
+    risultato = []
+    for contenuto in pagina.get_contents():
+        dati = doc.xref_stream(contenuto) or b""
+        for trovato in schema.finditer(dati):
+            nome = trovato.group(2).decode("latin-1")
+            if nome not in nomi:
+                continue
+            try:
+                matrice = pymupdf.Matrix(*[float(v) for v in trovato.group(1).split()])
+            except (TypeError, ValueError):
+                continue
+            rect = (pymupdf.Rect(0, 0, 1, 1) * matrice * trasformazione).normalize()
+            risultato.append((rect, nomi[nome], contenuto, trovato.start(), trovato.end(), nome))
+    return risultato
+
+
+def firme_pagina(doc: pymupdf.Document, indice_pagina: int) -> list[FirmaPdf]:
+    """Firme grafiche inserite dall'editor presenti sulla pagina, con la loro posizione."""
+    return [FirmaPdf(xref, rect) for rect, xref, *_ in _disegni_firme(doc, indice_pagina)]
+
+
+def _immagine_firma(doc: pymupdf.Document, xref: int) -> bytes:
+    """PNG (con trasparenza) dell'immagine di una firma."""
+    pixmap = pymupdf.Pixmap(doc, xref)
+    if not pixmap.alpha:
+        maschera = doc.xref_get_key(xref, "SMask")
+        if maschera[0] == "xref":
+            pixmap = pymupdf.Pixmap(pixmap, pymupdf.Pixmap(doc, int(maschera[1].split()[0])))
+    return pixmap.tobytes("png")
+
+
+def _togli_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf) -> None:
+    """Toglie dal contenuto della pagina il disegno di quella firma (in quella posizione)."""
+    pagina = doc[indice_pagina]
+    disegni = [d for d in _disegni_firme(doc, indice_pagina) if d[1] == firma.xref]
+    if not disegni:
+        raise ValueError("Firma non trovata sulla pagina.")
+    _, _, contenuto, inizio, fine, nome = min(disegni, key=lambda d: _distanza_rect(d[0], firma.rect))
+    dati = doc.xref_stream(contenuto)
+    doc.update_stream(contenuto, dati[:inizio] + dati[fine:])
+    ancora_usata = any(
+        re.search(rb"/" + re.escape(nome.encode("latin-1")) + rb"\s+Do", doc.xref_stream(x) or b"")
+        for x in pagina.get_contents()
+    )
+    if not ancora_usata:
+        try:
+            doc.xref_set_key(pagina.xref, f"Resources/XObject/{nome}", "null")
+        except Exception:
+            pass
+
+
+def elimina_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf) -> pymupdf.Document:
+    copia = _copia_documento(doc)
+    _togli_firma(copia, indice_pagina, firma)
+    return copia
+
+
+def sposta_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf,
+                 nuovo_rect: pymupdf.Rect) -> tuple[pymupdf.Document, FirmaPdf]:
+    """Sposta e/o ridimensiona una firma: la toglie e la reinserisce nel nuovo rettangolo."""
+    immagine = _immagine_firma(doc, firma.xref)
+    copia = _copia_documento(doc)
+    _togli_firma(copia, indice_pagina, firma)
+    return inserisci_firma(copia, indice_pagina, nuovo_rect, immagine)
+
+
 def conta_pagine(percorso) -> int:
     """Numero di pagine di un PDF su disco (errore chiaro se non è un PDF valido o è protetto)."""
     with pymupdf.open(percorso) as doc:
