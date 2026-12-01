@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   windows:
@@ -34,7 +35,7 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "Avvio riuscito; dimensione: $((Get-Item dist\EditorPDF.exe).Length / 1MB) MB"
           $info = (Get-Item dist\EditorPDF.exe).VersionInfo
-          if ($info.ProductName -ne 'Editor PDF') { throw "Informazioni di versione mancanti nell'exe" }
+          if ($info.ProductName -ne 'ModificaPDF') { throw "Informazioni di versione mancanti nell'exe" }
           Write-Host "Versione: $($info.ProductName) $($info.FileVersion) - $($info.FileDescription)"
 
       - name: Controlla la firma digitale dentro l'exe
@@ -45,9 +46,36 @@ jobs:
           Write-Host "Autotest firma riuscito"
 
       - uses: actions/upload-artifact@v4
+        id: exe-non-firmato
         with:
           name: EditorPDF-windows
           path: dist/EditorPDF.exe
+
+      # Firma gratuita con SignPath (vedi docs/FIRMA_DEL_CODICE.md): si attiva da sola quando
+      # le variabili SIGNPATH_* sono configurate; ogni firma va approvata in SignPath.io.
+      - name: Firma con SignPath
+        id: firma
+        if: vars.SIGNPATH_ORGANIZATION_ID != '' && github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.exe-non-firmato.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: firmato
+
+      - name: Usa l'exe firmato
+        if: steps.firma.outcome == 'success'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature firmato\EditorPDF.exe
+          if ($sig.Status -ne 'Valid') { throw "Firma non valida: $($sig.Status)" }
+          Copy-Item firmato\EditorPDF.exe dist\EditorPDF.exe -Force
+          Write-Host "Exe firmato da: $($sig.SignerCertificate.Subject)"
 
       - name: Pubblica in «Ultima versione»
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

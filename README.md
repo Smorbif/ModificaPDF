@@ -13,7 +13,7 @@ Il primo avvio richiede qualche secondo in più.
 Windows SmartScreen mostra questo avviso per i programmi scaricati da Internet che **non sono firmati con un certificato di firma del codice** e che non hanno ancora una «reputazione» (cioè non sono stati scaricati da molte persone). Non significa che il file sia pericoloso.
 
 - **Una volta per tutte, sul tuo PC**: tasto destro su `EditorPDF.exe` → **Proprietà** → in basso spunta **Sblocca** → **OK**. Da quel momento quel file si apre senza avvisi. (In alternativa: **Ulteriori informazioni → Esegui comunque**.) Va rifatto quando scarichi una nuova versione.
-- **Per eliminarlo per tutti** serve firmare l'exe con un certificato di firma del codice («code signing») intestato a te o alla tua azienda. Le strade possibili sono un certificato commerciale (OV/EV, da qualche centinaio di euro l'anno, oggi fornito su chiavetta o in cloud) oppure il servizio di firma di Microsoft in Azure (abbonamento mensile, con verifica dell'identità). Una volta ottenuto, la firma può essere aggiunta automaticamente alla creazione dell'exe su GitHub.
+- **Per eliminarlo per tutti** serve firmare l'exe con un certificato di firma del codice. Il progetto è predisposto per la firma **gratuita** di SignPath Foundation per i progetti open source: vedi `docs/FIRMA_DEL_CODICE.md`. In alternativa si può usare un certificato commerciale (OV/EV) o il servizio di firma di Microsoft in Azure, a pagamento.
 
 Per crearlo da solo sul tuo PC avvia `Crea_exe.bat`: al termine trovi `dist\EditorPDF.exe`.
 
@@ -79,6 +79,25 @@ Scegli il colore (blu o nero), poi clicca sulla pagina nel punto in cui metterla
 - Le scansioni senza testo selezionabile non sono modificabili; l'app non esegue OCR.
 - I PDF protetti da password non sono supportati. La modifica di un PDF firmato può invalidare la firma.
 - L'originale non viene sovrascritto: usa **Salva copia…** e scegli un nuovo file.
+
+## Licenza
+
+Questo programma è software libero, distribuito con licenza **GNU Affero General Public License v3.0** (vedi `LICENSE`), compatibile con la licenza di PyMuPDF. Le altre librerie (Pillow, sv-ttk, pyHanko) e i caratteri della firma hanno licenze permissive compatibili.
+
+## Privacy e modifiche al sistema
+
+- Il programma non invia dati in rete: lavora solo sui file che apri.
+- È **portatile**: non si installa. Per disinstallarlo basta cancellare `EditorPDF.exe`.
+- Scrive solo: la firma ricordata in `%APPDATA%\EditorPDF\firma.png` (se scegli «Ricorda questa firma»; puoi cancellarla da «Dimentica questa firma» o eliminando la cartella) e un file temporaneo per la stampa nella cartella temporanea di Windows.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (richiesta in corso: finché non è attiva l'exe è pubblicato non firmato; dettagli in `docs/FIRMA_DEL_CODICE.md`).
+
+- Committers and reviewers: [maintainers of this repository](https://github.com/Smorbif/ModificaPDF/graphs/contributors)
+- Approvers: repository owner ([Smorbif](https://github.com/Smorbif))
+
+Privacy policy: this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 ## Dipendenza
 
