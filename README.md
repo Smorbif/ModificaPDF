@@ -14,6 +14,19 @@ py -m pip install -r requirements.txt
 py app.py
 ```
 
+## Comandi rapidi
+
+| Tasti | Azione |
+| --- | --- |
+| Ctrl + rotella del mouse | Zoom sul punto sotto il mouse |
+| Ctrl + `+` / Ctrl + `-` / Ctrl + 0 | Ingrandisci / riduci / adatta alla larghezza |
+| Ctrl + O | Apri PDF |
+| Ctrl + S | Salva (la prima volta chiede dove salvare la copia, poi la aggiorna) |
+| Ctrl + Maiusc + S | Salva copia con nome |
+| Ctrl + E / Ctrl + T | Modalità Modifica testo / Aggiungi testo |
+
+Il riquadro sotto la barra mostra font, dimensione, stile (grassetto/corsivo) e colore del testo sotto il mouse o selezionato.
+
 ## Limiti
 
 - Per modificare il testo, clicca una parola e riscrivila nella casella che compare sulla pagina. La casella mostra quanto spazio c'è prima della parola successiva: la nuova parola deve restare su una riga e rientrare in quello spazio.
