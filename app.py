@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 try:
     import pymupdf
@@ -30,6 +31,13 @@ MARGINE_LATERALE = 24
 SPAZIO_TRA_PAGINE = 24
 DIMENSIONE_TESTO_NUOVO = 12
 COLORE_SELEZIONE = "#1687ff"
+COLORE_SFONDO = "#f3f4f6"
+COLORE_BARRA = "#fbfbfc"
+COLORE_BORDO = "#d5d9e0"
+COLORE_INFO = "#eef3fa"
+COLORE_AREA = "#8a9099"
+COLORE_TESTO = "#1f2328"
+COLORE_TESTO_SECONDARIO = "#5b6370"
 TOLLERANZA_CLIC_PX = 4
 
 
@@ -60,6 +68,8 @@ class EditorPdf:
         self.documento: pymupdf.Document | None = None
         self.percorso_originale: Path | None = None
         self.modificato = False
+        # Copia su cui salva Ctrl+S dopo il primo «Salva copia…».
+        self.percorso_salvataggio: Path | None = None
         self.modalita = "modifica"
         self.zoom = 1.0
         self.scala_pagina = 1.0
@@ -78,35 +88,135 @@ class EditorPdf:
 
     # ------------------------------------------------------------------ interfaccia
 
+    def _imposta_stile(self) -> None:
+        """Tema chiaro e uniforme per barra, pulsanti e riquadri."""
+        stile = ttk.Style(self.finestra)
+        if "clam" in stile.theme_names():
+            stile.theme_use("clam")
+        famiglia = "Segoe UI" if "Segoe UI" in tkfont.families(self.finestra) else "TkDefaultFont"
+        self.font_ui = (famiglia, 10)
+        self.font_ui_grassetto = (famiglia, 10, "bold")
+        self.finestra.configure(background=COLORE_SFONDO)
+        self.finestra.option_add("*Menu.font", self.font_ui)
+
+        stile.configure(".", font=self.font_ui, background=COLORE_SFONDO)
+        stile.configure("Barra.TFrame", background=COLORE_BARRA)
+        stile.configure("Barra.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO)
+        stile.configure("Gruppo.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO, font=(famiglia, 8))
+        stile.configure("Barra.TSeparator", background=COLORE_BORDO)
+
+        comune = {"padding": (10, 5), "width": 0, "borderwidth": 1, "focuscolor": COLORE_BARRA, "relief": "flat"}
+        stile.configure("Strumento.TButton", background=COLORE_BARRA, bordercolor=COLORE_BARRA,
+                        lightcolor=COLORE_BARRA, darkcolor=COLORE_BARRA, foreground=COLORE_TESTO, **comune)
+        stile.map("Strumento.TButton",
+                  background=[("pressed", "#d6dbe3"), ("active", "#e8ecf2")],
+                  bordercolor=[("active", COLORE_BORDO)])
+        stile.configure("Attivo.TButton", background="#e3efff", bordercolor=COLORE_SELEZIONE,
+                        lightcolor="#e3efff", darkcolor="#e3efff", foreground="#0b5cc2", **comune)
+        stile.map("Attivo.TButton", background=[("pressed", "#cfe3ff"), ("active", "#d8e9ff")])
+        stile.configure("Primario.TButton", background=COLORE_SELEZIONE, bordercolor=COLORE_SELEZIONE,
+                        lightcolor=COLORE_SELEZIONE, darkcolor=COLORE_SELEZIONE, foreground="white",
+                        font=self.font_ui_grassetto, **comune)
+        stile.map("Primario.TButton", background=[("pressed", "#0b5cc2"), ("active", "#3a9bff")])
+        stile.configure("Zoom.TButton", padding=(6, 5), width=2, background=COLORE_BARRA, bordercolor=COLORE_BORDO,
+                        lightcolor=COLORE_BARRA, darkcolor=COLORE_BARRA, focuscolor=COLORE_BARRA)
+        stile.map("Zoom.TButton", background=[("pressed", "#d6dbe3"), ("active", "#e8ecf2")])
+
+        stile.configure("Info.TFrame", background=COLORE_INFO)
+        stile.configure("Info.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO_SECONDARIO)
+        stile.configure("InfoValore.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO, font=self.font_ui_grassetto)
+        stile.configure("Stato.TFrame", background=COLORE_BARRA)
+        stile.configure("Stato.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO)
+
+    def _crea_menu(self) -> None:
+        menu = tk.Menu(self.finestra)
+        menu_file = tk.Menu(menu, tearoff=False)
+        menu_file.add_command(label="Apri PDF…", accelerator="Ctrl+O", command=self._apri_pdf)
+        menu_file.add_separator()
+        menu_file.add_command(label="Salva", accelerator="Ctrl+S", command=self._scorciatoia_salva)
+        menu_file.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
+        menu_file.add_separator()
+        menu_file.add_command(label="Esci", command=self._chiudi)
+        menu.add_cascade(label="File", menu=menu_file)
+
+        menu_modifica = tk.Menu(menu, tearoff=False)
+        menu_modifica.add_radiobutton(label="Modifica testo", accelerator="Ctrl+E", variable=self.modalita_var,
+                                      value="modifica", command=lambda: self._imposta_modalita("modifica"))
+        menu_modifica.add_radiobutton(label="Aggiungi testo", accelerator="Ctrl+T", variable=self.modalita_var,
+                                      value="aggiungi", command=lambda: self._imposta_modalita("aggiungi"))
+        menu.add_cascade(label="Modifica", menu=menu_modifica)
+
+        menu_vista = tk.Menu(menu, tearoff=False)
+        menu_vista.add_command(label="Ingrandisci", accelerator="Ctrl++  /  Ctrl+rotella", command=lambda: self._cambia_zoom(1.18))
+        menu_vista.add_command(label="Riduci", accelerator="Ctrl+−", command=lambda: self._cambia_zoom(0.85))
+        menu_vista.add_command(label="Adatta alla larghezza", accelerator="Ctrl+0", command=self._zoom_adatta)
+        menu.add_cascade(label="Visualizza", menu=menu_vista)
+        self.finestra.configure(menu=menu)
+
     def _crea_interfaccia(self) -> None:
-        barra = ttk.Frame(self.finestra, padding=(10, 8))
+        self._imposta_stile()
+        self.modalita_var = tk.StringVar(value=self.modalita)
+        self._crea_menu()
+
+        barra = ttk.Frame(self.finestra, style="Barra.TFrame", padding=(12, 8))
         barra.pack(fill="x")
 
-        ttk.Button(barra, text="Apri PDF…", command=self._apri_pdf).pack(side="left")
-        ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=10)
-        self.etichetta_pagina = ttk.Label(barra, text="Nessun PDF aperto", width=18, anchor="center")
-        self.etichetta_pagina.pack(side="left", padx=5)
+        def separatore() -> None:
+            ttk.Separator(barra, orient="vertical", style="Barra.TSeparator").pack(side="left", fill="y", padx=12, pady=2)
 
-        ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=10)
-        ttk.Button(barra, text="−", width=3, command=lambda: self._cambia_zoom(0.85)).pack(side="left")
-        ttk.Button(barra, text="+", width=3, command=lambda: self._cambia_zoom(1.18)).pack(side="left", padx=(3, 10))
+        ttk.Button(barra, text="Apri…", style="Strumento.TButton", command=self._apri_pdf).pack(side="left")
+        self.pulsante_salva = ttk.Button(barra, text="Salva", style="Strumento.TButton", command=self._scorciatoia_salva)
+        self.pulsante_salva.pack(side="left", padx=(4, 0))
+        separatore()
 
         self.pulsante_modifica = ttk.Button(
-            barra, text="Modifica testo", command=lambda: self._imposta_modalita("modifica")
+            barra, text="\u270e  Modifica testo", style="Attivo.TButton",
+            command=lambda: self._imposta_modalita("modifica"),
         )
         self.pulsante_modifica.pack(side="left")
         self.pulsante_aggiungi = ttk.Button(
-            barra, text="Aggiungi testo", command=lambda: self._imposta_modalita("aggiungi")
+            barra, text="\uff0b  Aggiungi testo", style="Strumento.TButton",
+            command=lambda: self._imposta_modalita("aggiungi"),
         )
-        self.pulsante_aggiungi.pack(side="left", padx=(5, 0))
-        ttk.Button(barra, text="Salva copia…", command=self._salva_copia).pack(side="right")
+        self.pulsante_aggiungi.pack(side="left", padx=(4, 0))
+        separatore()
+
+        ttk.Button(barra, text="\u2212", style="Zoom.TButton", command=lambda: self._cambia_zoom(0.85)).pack(side="left")
+        self.etichetta_zoom = ttk.Label(barra, text="100%", width=6, anchor="center", style="Barra.TLabel")
+        self.etichetta_zoom.pack(side="left")
+        ttk.Button(barra, text="+", style="Zoom.TButton", command=lambda: self._cambia_zoom(1.18)).pack(side="left")
+        separatore()
+
+        self.etichetta_pagina = ttk.Label(barra, text="Nessun PDF aperto", style="Barra.TLabel")
+        self.etichetta_pagina.pack(side="left")
+
+        ttk.Button(barra, text="Salva copia…", style="Primario.TButton", command=self._salva_copia).pack(side="right")
+        tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
+
+        # Riquadro con le informazioni sul carattere del testo selezionato.
+        riquadro_font = ttk.Frame(self.finestra, style="Info.TFrame", padding=(14, 6))
+        riquadro_font.pack(fill="x")
+        self.info_font = tk.StringVar()
+        self.info_valori: dict[str, tk.StringVar] = {}
+        self.info_vuoto = ttk.Label(riquadro_font, textvariable=self.info_font, style="Info.TLabel")
+        self.info_campi = ttk.Frame(riquadro_font, style="Info.TFrame")
+        for chiave, etichetta in (("font", "Font"), ("dimensione", "Dimensione"), ("stile", "Stile"), ("colore", "Colore")):
+            ttk.Label(self.info_campi, text=etichetta, style="Info.TLabel").pack(side="left", padx=(0, 6))
+            if chiave == "colore":
+                self.campione_colore = tk.Frame(self.info_campi, width=12, height=12, background="#000000",
+                                                highlightthickness=1, highlightbackground=COLORE_BORDO)
+                self.campione_colore.pack(side="left", padx=(0, 5))
+            variabile = tk.StringVar()
+            self.info_valori[chiave] = variabile
+            ttk.Label(self.info_campi, textvariable=variabile, style="InfoValore.TLabel").pack(side="left", padx=(0, 22))
+        tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
 
         area = ttk.Frame(self.finestra)
-        area.pack(fill="both", expand=True, padx=10)
+        area.pack(fill="both", expand=True)
         area.rowconfigure(0, weight=1)
         area.columnconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(area, background="#777777", highlightthickness=0, yscrollincrement=40)
+        self.canvas = tk.Canvas(area, background=COLORE_AREA, highlightthickness=0, yscrollincrement=40)
         self.barra_verticale = ttk.Scrollbar(area, orient="vertical", command=self.canvas.yview)
         barra_orizzontale = ttk.Scrollbar(area, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(
@@ -120,12 +230,34 @@ class EditorPdf:
         self.canvas.bind("<Motion>", self._movimento_mouse)
         self.canvas.bind("<MouseWheel>", self._scroll_mouse)
         self.canvas.bind("<Configure>", self._canvas_ridimensionato)
-        self.canvas.bind("<Leave>", lambda _evento: self.canvas.delete("evidenzia"))
+        self.canvas.bind("<Leave>", self._mouse_uscito)
         self.finestra.bind("<Prior>", lambda _evento: self.canvas.yview_scroll(-1, "pages"))
         self.finestra.bind("<Next>", lambda _evento: self.canvas.yview_scroll(1, "pages"))
+        for sequenza in ("<Control-s>", "<Control-S>"):
+            self.finestra.bind(sequenza, self._scorciatoia_salva)
+        for sequenza in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(1.18))
+        for sequenza in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.finestra.bind(sequenza, lambda _evento: self._cambia_zoom(0.85))
+        # Linux/X11 invia la rotella come Button-4/5.
+        self.canvas.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
+        self.canvas.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
+
+        for sequenza in ("<Control-o>", "<Control-O>"):
+            self.finestra.bind(sequenza, lambda _evento: self._apri_pdf())
+        self.finestra.bind("<Control-Shift-S>", lambda _evento: self._salva_copia())
+        self.finestra.bind("<Control-0>", lambda _evento: self._zoom_adatta())
+        for sequenza in ("<Control-e>", "<Control-E>"):
+            self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
+        for sequenza in ("<Control-t>", "<Control-T>"):
+            self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("aggiungi"))
 
         self.stato = tk.StringVar(value="Apri un PDF. Clicca su una parola per modificarla.")
-        ttk.Label(self.finestra, textvariable=self.stato, padding=(10, 6), anchor="w").pack(fill="x")
+        barra_stato = ttk.Frame(self.finestra, style="Stato.TFrame", padding=(12, 4))
+        barra_stato.pack(fill="x", side="bottom", before=area)
+        ttk.Label(barra_stato, textvariable=self.stato, style="Stato.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
+        ttk.Label(barra_stato, text="Ctrl+rotella: zoom   ·   Ctrl+S: salva", style="Stato.TLabel").pack(side="right")
+        self._mostra_info_font(None)
 
     def _mostra_istruzioni(self) -> None:
         self.canvas.create_text(
@@ -137,6 +269,7 @@ class EditorPdf:
             "In modalità Modifica testo, clicca una parola e riscrivila direttamente sulla pagina:\n"
             "Invio conferma, Esc annulla.\n"
             "Usa Aggiungi testo per inserire testo in un punto della pagina.\n"
+            "Ctrl + rotella del mouse: zoom.   Ctrl+S: salva.\n"
             "Le modifiche restano in memoria finché non salvi una copia.",
             font=("Segoe UI", 13),
         )
@@ -180,19 +313,56 @@ class EditorPdf:
             self.documento.close()
         self.documento = documento
         self.percorso_originale = percorso
+        self.percorso_salvataggio = None
         self.modificato = False
         self.zoom = 1.0
+        self._mostra_info_font(None)
         self._disponi_pagine()
         self.canvas.yview_moveto(0)
         self.canvas.xview_moveto(0)
 
-    def _cambia_zoom(self, fattore: float) -> None:
+    def _zoom_adatta(self) -> None:
+        """Torna allo zoom iniziale (pagina adattata alla larghezza della finestra)."""
+        if self.documento is not None and self.zoom != 1.0:
+            self._cambia_zoom(1.0 / self.zoom)
+
+    def _cambia_zoom(self, fattore: float, evento=None) -> None:
+        """Cambia lo zoom tenendo fermo il punto sotto il mouse (o il centro della vista)."""
         if self.documento is None:
             return
-        frazione = self.canvas.yview()[0]
-        self.zoom = min(2.2, max(0.55, self.zoom * fattore))
+        # Una casella aperta va confermata prima di ridisporre le pagine.
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        zoom_nuovo = min(4.0, max(0.3, self.zoom * fattore))
+        if abs(zoom_nuovo - self.zoom) < 1e-6:
+            return
+        if evento is not None:
+            schermo_x, schermo_y = evento.x, evento.y
+        else:
+            schermo_x, schermo_y = self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
+        canvas_x = self.canvas.canvasx(schermo_x)
+        canvas_y = self.canvas.canvasy(schermo_y)
+        # Punto di riferimento in coordinate PDF: pagina sotto il mouse, o la più vicina.
+        riferimento = None
+        for indice, (x, y, larghezza, altezza) in enumerate(self.disposizione):
+            if canvas_y <= y + altezza + SPAZIO_TRA_PAGINE or indice == len(self.disposizione) - 1:
+                riferimento = (indice, (canvas_x - x) / self.scala_pagina, (canvas_y - y) / self.scala_pagina)
+                break
+
+        self.zoom = zoom_nuovo
         self._disponi_pagine()
-        self.canvas.yview_moveto(frazione)
+        self.finestra.update_idletasks()
+        if riferimento is None:
+            return
+        indice, x_pdf, y_pdf = riferimento
+        x, y, _, _ = self.disposizione[indice]
+        nuovo_x = x + x_pdf * self.scala_pagina
+        nuovo_y = y + y_pdf * self.scala_pagina
+        larghezza_totale = max(self.canvas.winfo_width(), self.larghezza_contenuto)
+        self.canvas.xview_moveto(max(0.0, (nuovo_x - schermo_x) / larghezza_totale))
+        self.canvas.yview_moveto(max(0.0, (nuovo_y - schermo_y) / self.altezza_contenuto))
+        self._pianifica_render()
 
     # ------------------------------------------------------------------ disposizione e rendering
 
@@ -227,6 +397,7 @@ class EditorPdf:
             )
             y += altezza_px + SPAZIO_TRA_PAGINE
         self.larghezza_contenuto = round(larghezza_massima * self.scala_pagina) + 2 * MARGINE_LATERALE
+        self.etichetta_zoom.configure(text=f"{round(self.zoom * 100)}%")
         self.altezza_contenuto = y - SPAZIO_TRA_PAGINE + MARGINE_SUPERIORE
         self._centra_pagine()
         self._pianifica_render()
@@ -352,8 +523,35 @@ class EditorPdf:
         scala = self.scala_pagina
         return x + rect.x0 * scala, y + rect.y0 * scala, x + rect.x1 * scala, y + rect.y1 * scala
 
-    def _scroll_mouse(self, evento) -> None:
-        self.canvas.yview_scroll(int(round(-evento.delta / 40)), "units")
+    def _scroll_mouse(self, evento, delta: int | None = None) -> str:
+        delta = evento.delta if delta is None else delta
+        if evento.state & 0x0004:  # Ctrl premuto: zoom
+            self._cambia_zoom(1.1 if delta > 0 else 1 / 1.1, evento)
+        else:
+            self.canvas.yview_scroll(int(round(-delta / 40)), "units")
+        return "break"
+
+    def _mostra_info_font(self, testo: TestoPdf | None) -> None:
+        if testo is None and self.editor is not None and self.editor["bersaglio"] is not None:
+            testo = self.editor["bersaglio"]
+        if testo is None:
+            self.info_campi.pack_forget()
+            self.info_font.set("Carattere: passa con il mouse su un testo o selezionalo per vederne font, dimensione e stile.")
+            self.info_vuoto.pack(side="left")
+            return
+        stile = [nome for nome, attivo in (("Grassetto", testo.grassetto), ("Corsivo", testo.corsivo)) if attivo]
+        self.info_valori["font"].set(testo.nome_font or "sconosciuto")
+        self.info_valori["dimensione"].set(f"{testo.dimensione:.1f} pt")
+        self.info_valori["stile"].set(", ".join(stile) if stile else "Normale")
+        colore = _colore_hex(testo.colore)
+        self.info_valori["colore"].set(colore)
+        self.campione_colore.configure(background=colore)
+        self.info_vuoto.pack_forget()
+        self.info_campi.pack(side="left")
+
+    def _mouse_uscito(self, _evento) -> None:
+        self.canvas.delete("evidenzia")
+        self._mostra_info_font(None)
 
     def _movimento_mouse(self, evento) -> None:
         posizione = self._posizione_pagina(evento)
@@ -362,6 +560,7 @@ class EditorPdf:
             self.canvas.configure(cursor="")
             return
         testo = self._testo_sotto(*posizione)
+        self._mostra_info_font(testo)
         if testo is None:
             self.canvas.configure(cursor="")
             return
@@ -392,6 +591,9 @@ class EditorPdf:
     def _imposta_modalita(self, modalita: str) -> None:
         self._conferma_editor()
         self.modalita = modalita
+        self.modalita_var.set(modalita)
+        self.pulsante_modifica.configure(style="Attivo.TButton" if modalita == "modifica" else "Strumento.TButton")
+        self.pulsante_aggiungi.configure(style="Attivo.TButton" if modalita == "aggiungi" else "Strumento.TButton")
         if modalita == "modifica":
             self.stato.set("Clicca sulla parola da modificare.")
         else:
@@ -468,8 +670,11 @@ class EditorPdf:
         campo.bind("<Escape>", lambda _evento: self._chiudi_editor())
         campo.bind("<FocusOut>", self._editor_perde_focus)
         campo.bind("<MouseWheel>", self._scroll_mouse)
+        campo.bind("<Button-4>", lambda evento: self._scroll_mouse(evento, delta=120))
+        campo.bind("<Button-5>", lambda evento: self._scroll_mouse(evento, delta=-120))
         campo.focus_set()
         self.canvas.delete("evidenzia")
+        self._mostra_info_font(bersaglio)
         self.stato.set("Scrivi il testo direttamente sulla pagina: Invio conferma, Esc annulla.")
 
     def _editor_perde_focus(self, _evento) -> None:
@@ -490,6 +695,7 @@ class EditorPdf:
         editor, self.editor = self.editor, None
         self.canvas.delete(editor["id"])
         editor["campo"].destroy()
+        self._mostra_info_font(None)
 
     def _conferma_editor(self) -> None:
         """Applica il testo scritto nella casella sulla pagina; in caso di errore la lascia aperta."""
@@ -524,6 +730,33 @@ class EditorPdf:
 
     # ------------------------------------------------------------------ salvataggio e chiusura
 
+    def _scorciatoia_salva(self, _evento=None) -> str:
+        """Ctrl+S: la prima volta chiede dove salvare, poi aggiorna la stessa copia."""
+        self._conferma_editor()
+        if self.editor is not None:
+            return "break"
+        if self.documento is None:
+            messagebox.showinfo("Nessun PDF", "Apri prima un PDF.")
+            return "break"
+        if self.percorso_salvataggio is None:
+            self._salva_copia()
+        else:
+            self._scrivi_pdf(self.percorso_salvataggio, conferma=False)
+        return "break"
+
+    def _scrivi_pdf(self, destinazione: Path, conferma: bool = True) -> bool:
+        try:
+            self.documento.save(str(destinazione), garbage=4, deflate=True)
+        except Exception as errore:
+            messagebox.showerror("Salvataggio non riuscito", str(errore))
+            return False
+        self.modificato = False
+        self.percorso_salvataggio = destinazione
+        self.stato.set(f"Copia salvata: {destinazione}   (Ctrl+S per aggiornarla)")
+        if conferma:
+            messagebox.showinfo("PDF salvato", f"Copia salvata in:\n{destinazione}")
+        return True
+
     def _salva_copia(self) -> None:
         self._conferma_editor()
         if self.editor is not None:
@@ -549,14 +782,7 @@ class EditorPdf:
             "Sovrascrivi il file?", f"Il file esiste già:\n{destinazione}\n\nVuoi sostituirlo?"
         ):
             return
-        try:
-            self.documento.save(str(destinazione), garbage=4, deflate=True)
-        except Exception as errore:
-            messagebox.showerror("Salvataggio non riuscito", str(errore))
-            return
-        self.modificato = False
-        self.stato.set(f"Copia salvata: {destinazione}")
-        messagebox.showinfo("PDF salvato", f"Copia salvata in:\n{destinazione}")
+        self._scrivi_pdf(destinazione)
 
     def _chiudi(self) -> None:
         if not self._chiedi_di_scartare():
