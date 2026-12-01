@@ -31,6 +31,10 @@ py app.py
 | Ctrl + O | Apri PDF |
 | Ctrl + S | Salva (la prima volta chiede dove salvare la copia, poi la aggiorna) |
 | Ctrl + Maiusc + S | Salva copia con nome |
+| Ctrl + Z / Ctrl + Y | Annulla / ripeti l'ultima modifica |
+| Ctrl + C | Copia il testo selezionato (o la parola sotto il mouse, con il suo stile) |
+| Ctrl + V | Incolla il testo degli appunti nel punto del mouse |
+| Trascina col mouse, poi Canc | Seleziona una porzione di testo (anche su più righe) e la elimina |
 | Ctrl + P | Stampa (sulla stampante predefinita, oppure aprendo il PDF nel visualizzatore) |
 | Tasto destro su un testo | Copia font, dimensione, stile e colore per il testo da aggiungere |
 | Ctrl + E / Ctrl + T | Modalità Modifica testo / Aggiungi testo |
@@ -42,7 +46,8 @@ Il riquadro sotto la barra ha due righe:
 
 ## Limiti
 
-- Per modificare il testo, clicca una parola e riscrivila nella casella che compare sulla pagina. La casella mostra quanto spazio c'è prima della parola successiva: la nuova parola deve restare su una riga e rientrare in quello spazio.
+- Per modificare il testo, clicca su una riga: tutta la riga diventa una casella. Se aggiungi lettere o parole, il resto della riga scorre a destra; grassetto, corsivo, colori e spaziatura originale delle parti non toccate restano com'erano. Il testo non va a capo da solo: se una riga diventa più lunga del margine destro della pagina, la modifica non viene applicata.
+- Trascinando col mouse puoi selezionare una porzione di testo, anche su più righe, ed eliminarla con Canc: il resto di ogni riga si ricompatta.
 - Le pagine vengono renderizzate man mano che scorri; con i tasti PagSu e PagGiù ti sposti di una schermata.
 - La modifica riusa la baseline, il font incorporato, il peso, il colore e la dimensione del testo selezionato, quando disponibili nel PDF. Se il font non è incorporato o non contiene i nuovi caratteri, usa un font standard con stile equivalente.
 - Il testo originale viene coperto con uno sfondo bianco; controlla il PDF salvato, soprattutto se la pagina ha uno sfondo colorato o complesso.

@@ -88,13 +88,25 @@ def _disegna(nome: str, d: ImageDraw.ImageDraw, colore, spessore: int, scala: in
         # Contagocce: preleva lo stile da un testo.
         _linee(d, [(40, 10), (54, 24)], colore, spessore, scala)
         _linee(d, [(36, 16), (48, 28), (20, 56), (8, 56), (8, 44)], colore, spessore, scala, chiusa=True)
+    elif nome in ("annulla", "ripeti"):
+        # Freccia curva: verso sinistra per annullare, specchiata per ripetere.
+        def x(v):
+            return v if nome == "annulla" else 64 - v
+
+        punti = []
+        for i in range(0, 181, 15):
+            a = math.radians(-90 + i)
+            punti.append((x(34 + 18 * math.cos(a)), 34 + 14 * math.sin(a)))
+        punti = [(x(12), 20)] + punti + [(x(22), 48)]
+        _linee(d, punti, colore, spessore, scala)
+        _linee(d, [(x(22), 10), (x(12), 20), (x(22), 30)], colore, spessore, scala)
     elif nome == "colore":
         d.ellipse([8 * scala, 8 * scala, 56 * scala, 56 * scala], outline=colore, width=spessore)
     else:
         raise ValueError(f"Icona sconosciuta: {nome}")
 
 
-NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile")
+NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile", "annulla", "ripeti")
 
 
 def crea_icona(nome: str, lato: int, colore: str = "#1f2328", spessore_px: float = 1.6) -> Image.Image:
