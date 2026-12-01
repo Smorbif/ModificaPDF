@@ -752,6 +752,134 @@ def elimina_caratteri(
 # ---------------------------------------------------------------------------- unione di più PDF
 
 
+def _matrice_raddrizzamento(rotazione: int, box: pymupdf.Rect) -> pymupdf.Matrix:
+    """Matrice (spazio utente PDF, y verso l'alto) che applica la rotazione di visualizzazione."""
+    x0, y0, x1, y1 = box.x0, box.y0, box.x1, box.y1
+    if rotazione == 90:
+        return pymupdf.Matrix(0, -1, 1, 0, -y0, x1)
+    if rotazione == 180:
+        return pymupdf.Matrix(-1, 0, 0, -1, x1, y1)
+    return pymupdf.Matrix(0, 1, -1, 0, y1, -x0)  # 270
+
+
+def _box_pdf(doc: pymupdf.Document, xref: int, chiave: str) -> pymupdf.Rect | None:
+    tipo, valore = doc.xref_get_key(xref, chiave)
+    if tipo != "array":
+        return None
+    try:
+        numeri = [float(v) for v in valore.strip("[]").split()]
+    except ValueError:
+        return None
+    if len(numeri) != 4:
+        return None
+    return pymupdf.Rect(min(numeri[0], numeri[2]), min(numeri[1], numeri[3]),
+                        max(numeri[0], numeri[2]), max(numeri[1], numeri[3]))
+
+
+def _scrivi_box(doc: pymupdf.Document, xref: int, chiave: str, rect: pymupdf.Rect) -> None:
+    doc.xref_set_key(xref, chiave, "[%g %g %g %g]" % (rect.x0, rect.y0, rect.x1, rect.y1))
+
+
+def _nuovo_stream(doc: pymupdf.Document, contenuto: bytes) -> int:
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, contenuto)
+    return xref
+
+
+def raddrizza_pagine(doc: pymupdf.Document) -> int:
+    """Elimina la rotazione (/Rotate) delle pagine incorporandola nel contenuto.
+
+    L'aspetto della pagina resta identico, ma testo estratto, firme, testo aggiunto e
+    aree da cancellare usano finalmente le stesse coordinate che si vedono a schermo.
+    Restituisce il numero di pagine raddrizzate.
+    """
+    raddrizzate = 0
+    for pagina in doc:
+        rotazione = pagina.rotation % 360
+        if rotazione not in (90, 180, 270):
+            continue
+        xref = pagina.xref
+        mediabox = pagina.mediabox
+        # mediabox di PyMuPDF è già in spazio PDF (y verso l'alto) ma può essere ereditato:
+        # lo si riscrive comunque esplicitamente sulla pagina.
+        matrice = _matrice_raddrizzamento(rotazione, mediabox)
+
+        def trasforma(rect: pymupdf.Rect) -> pymupdf.Rect:
+            return (rect * matrice).normalize()
+
+        cropbox = _box_pdf(doc, xref, "CropBox")
+        if cropbox is None:
+            cropbox = pymupdf.Rect(pagina.cropbox.x0, mediabox.y1 - pagina.cropbox.y1,
+                                   pagina.cropbox.x1, mediabox.y1 - pagina.cropbox.y0)
+
+        # Contenuto: "q <matrice> cm ... Q" attorno al contenuto originale (reso bilanciato).
+        pagina.wrap_contents()
+        contenuti = pagina.get_contents()
+        prima = _nuovo_stream(doc, b"q %g %g %g %g %g %g cm\n" % tuple(matrice))
+        dopo = _nuovo_stream(doc, b"\nQ\n")
+        elenco = " ".join(f"{x} 0 R" for x in [prima, *contenuti, dopo])
+        doc.xref_set_key(xref, "Contents", f"[{elenco}]")
+
+        # Annotazioni (link, campi, note…): si spostano con la pagina e l'aspetto ruota con loro.
+        tipo, annotazioni = doc.xref_get_key(xref, "Annots")
+        riferimenti = []
+        if tipo == "array":
+            riferimenti = [int(v) for v in re.findall(r"(\d+) 0 R", annotazioni)]
+        elif tipo == "xref":
+            interno = doc.xref_object(int(annotazioni.split()[0]))
+            riferimenti = [int(v) for v in re.findall(r"(\d+) 0 R", interno)]
+        lineare = pymupdf.Matrix(matrice.a, matrice.b, matrice.c, matrice.d, 0, 0)
+        for annotazione in riferimenti:
+            rect = _box_pdf(doc, annotazione, "Rect")
+            if rect is not None:
+                _scrivi_box(doc, annotazione, "Rect", trasforma(rect))
+            tipo_q, quad = doc.xref_get_key(annotazione, "QuadPoints")
+            if tipo_q == "array":
+                numeri = [float(v) for v in quad.strip("[]").split()]
+                punti = []
+                for i in range(0, len(numeri) - 1, 2):
+                    punto = pymupdf.Point(numeri[i], numeri[i + 1]) * matrice
+                    punti += [punto.x, punto.y]
+                doc.xref_set_key(annotazione, "QuadPoints", "[" + " ".join("%g" % v for v in punti) + "]")
+            for stream in _stream_aspetto(doc, annotazione):
+                tipo_m, valore = doc.xref_get_key(stream, "Matrix")
+                originale = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+                if tipo_m == "array":
+                    try:
+                        originale = pymupdf.Matrix(*[float(v) for v in valore.strip("[]").split()])
+                    except (TypeError, ValueError):
+                        pass
+                nuova = originale * lineare
+                doc.xref_set_key(stream, "Matrix", "[%g %g %g %g %g %g]" % tuple(nuova))
+
+        _scrivi_box(doc, xref, "MediaBox", trasforma(mediabox))
+        _scrivi_box(doc, xref, "CropBox", trasforma(cropbox))
+        for chiave in ("TrimBox", "BleedBox", "ArtBox"):
+            box = _box_pdf(doc, xref, chiave)
+            if box is not None:
+                _scrivi_box(doc, xref, chiave, trasforma(box))
+        doc.xref_set_key(xref, "Rotate", "0")
+        raddrizzate += 1
+    return raddrizzate
+
+
+def _stream_aspetto(doc: pymupdf.Document, annotazione: int) -> list[int]:
+    """Xref degli stream di aspetto (/AP /N, /D, /R e relativi stati) di un'annotazione."""
+    risultato = []
+    for chiave in ("AP/N", "AP/D", "AP/R"):
+        tipo, valore = doc.xref_get_key(annotazione, chiave)
+        if tipo == "xref":
+            numero = int(valore.split()[0])
+            if doc.xref_is_stream(numero):
+                risultato.append(numero)
+            else:  # dizionario di stati (es. caselle di controllo)
+                risultato += [int(v) for v in re.findall(r"(\d+) 0 R", doc.xref_object(numero))]
+        elif tipo == "dict":
+            risultato += [int(v) for v in re.findall(r"(\d+) 0 R", valore)]
+    return [x for x in risultato if doc.xref_is_stream(x)]
+
+
 def conta_pagine(percorso) -> int:
     """Numero di pagine di un PDF su disco (errore chiaro se non è un PDF valido o è protetto)."""
     with pymupdf.open(percorso) as doc:

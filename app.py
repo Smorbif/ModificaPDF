@@ -53,6 +53,7 @@ from pdf_replacer import (
     aggiungi_testo,
     modifica_testo,
     parole_testo,
+    raddrizza_pagine,
     stile_da_testo,
 )
 
@@ -604,15 +605,18 @@ class FinestraUnisci:
         finestra.title("Unisci PDF")
         finestra.transient(editor.finestra)
         finestra.configure(background=COLORE_SFONDO)
-        finestra.minsize(620, 380)
-        finestra.geometry("720x440")
 
         corpo = ttk.Frame(finestra, padding=16)
         corpo.pack(fill="both", expand=True)
         ttk.Label(corpo, text="Unisci PDF", font=(editor.font_ui[0], 14, "bold")).pack(anchor="w")
         ttk.Label(corpo, text="Aggiungi i PDF e mettili nell'ordine in cui devono comparire. "
                               "Il risultato si apre nell'editor: poi lo salvi con Ctrl+S.",
-                  foreground=COLORE_TESTO_SECONDARIO, wraplength=660, justify="left").pack(anchor="w", pady=(2, 10))
+                  foreground=COLORE_TESTO_SECONDARIO, wraplength=round(660 * editor.scala_ui), justify="left").pack(anchor="w", pady=(2, 10))
+
+        # Il piede (Annulla / Unisci) va impacchettato prima dell'elenco: così resta sempre
+        # visibile anche quando la finestra è più bassa del necessario.
+        piede = ttk.Frame(corpo, padding=(0, 14, 0, 0))
+        piede.pack(side="bottom", fill="x")
 
         centro = ttk.Frame(corpo)
         centro.pack(fill="both", expand=True)
@@ -646,8 +650,6 @@ class FinestraUnisci:
                                            command=self._rimuovi)
         self.pulsante_rimuovi.pack(fill="x", pady=(14, 0))
 
-        piede = ttk.Frame(corpo, padding=(0, 14, 0, 0))
-        piede.pack(fill="x")
         self.riepilogo = ttk.Label(piede, foreground=COLORE_TESTO_SECONDARIO)
         self.riepilogo.pack(side="left")
         self.pulsante_unisci = ttk.Button(piede, text=" Unisci e apri", image=icone["unisci"], compound="left",
@@ -661,6 +663,13 @@ class FinestraUnisci:
             self.voci.append({"nome": nome, "percorso": None, "documento": editor.documento,
                               "pagine": editor.documento.page_count, "cartella": str(editor.percorso_originale.parent)})
         self._ridisegna()
+        # Dimensioni calcolate dal contenuto reale (tiene conto del ridimensionamento DPI di Windows).
+        finestra.update_idletasks()
+        scala = editor.scala_ui
+        larghezza = max(round(720 * scala), finestra.winfo_reqwidth())
+        altezza = max(round(440 * scala), finestra.winfo_reqheight())
+        finestra.minsize(min(larghezza, round(620 * scala)), finestra.winfo_reqheight())
+        finestra.geometry(f"{larghezza}x{altezza}")
         finestra.grab_set()
         finestra.focus_set()
         if not self.voci:
@@ -750,6 +759,7 @@ class EditorPdf:
         self.finestra.title("Editor visuale PDF")
         self.finestra.geometry("1120x820")
         self.finestra.minsize(760, 560)
+        self._massimizza()
         self.finestra.protocol("WM_DELETE_WINDOW", self._chiudi)
 
         self.documento: pymupdf.Document | None = None
@@ -1166,8 +1176,25 @@ class EditorPdf:
                 f"Aperto {self.percorso_originale.name}. Clicca su una parola per modificarla."
             )
 
+    def _massimizza(self) -> None:
+        """Apre la finestra a tutto schermo (massimizzata, non a schermo intero)."""
+        try:
+            self.finestra.state("zoomed")  # Windows e macOS
+        except tk.TclError:
+            try:
+                self.finestra.attributes("-zoomed", True)  # Linux
+            except tk.TclError:
+                pass
+
     def _carica_documento(self, documento: pymupdf.Document, percorso: Path) -> None:
         self._chiudi_editor()
+        try:
+            # Le pagine ruotate (/Rotate) usano coordinate interne diverse da quelle a schermo:
+            # si raddrizzano subito (aspetto identico) così clic, firma e cancellazioni
+            # finiscono esattamente dove si vede.
+            raddrizza_pagine(documento)
+        except Exception:
+            pass
         if self.documento is not None:
             self.documento.close()
         self.documento = documento
