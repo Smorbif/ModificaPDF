@@ -123,6 +123,13 @@ class EditorPdf:
         self.documento: pymupdf.Document | None = None
         self.percorso_originale: Path | None = None
         self.modificato = False
+        # Annulla/ripeti: versioni precedenti e successive del documento (PDF in byte).
+        self.cronologia: list[bytes] = []
+        self.rifai: list[bytes] = []
+        # Lunghezza della cronologia al momento dell'ultimo salvataggio (per sapere se ci sono modifiche).
+        self._cronologia_salvata = 0
+        # Ultima posizione del mouse sulla pagina (indice, x, y) per Ctrl+V.
+        self.ultima_posizione: tuple[int, float, float] | None = None
         # Copia su cui salva Ctrl+S dopo il primo «Salva copia…».
         self.percorso_salvataggio: Path | None = None
         self.modalita = "modifica"
@@ -185,7 +192,7 @@ class EditorPdf:
         spessore = 1.45 * self.scala_ui
         self.icone: dict[str, ImageTk.PhotoImage] = {}
         for nome in ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro",
-                     "copia_stile"):
+                     "copia_stile", "annulla", "ripeti"):
             self.icone[nome] = ImageTk.PhotoImage(crea_icona(nome, lato, COLORE_TESTO, spessore))
         self.icone["salva_bianca"] = ImageTk.PhotoImage(crea_icona("salva", lato, "#ffffff", spessore))
         for nome in ("modifica", "aggiungi"):
@@ -239,6 +246,11 @@ class EditorPdf:
         menu.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
         menu.add_command(label="Stampa…", accelerator="Ctrl+P", command=self._stampa)
         menu.add_separator()
+        menu.add_command(label="Annulla", accelerator="Ctrl+Z", command=self._annulla)
+        menu.add_command(label="Ripeti", accelerator="Ctrl+Y", command=self._ripeti)
+        menu.add_command(label="Copia testo sotto il mouse", accelerator="Ctrl+C", command=self._copia)
+        menu.add_command(label="Incolla nel punto del mouse", accelerator="Ctrl+V", command=self._incolla)
+        menu.add_separator()
         menu.add_radiobutton(label="Modifica testo", accelerator="Ctrl+E", variable=self.modalita_var,
                              value="modifica", command=lambda: self._imposta_modalita("modifica"))
         menu.add_radiobutton(label="Aggiungi testo", accelerator="Ctrl+T", variable=self.modalita_var,
@@ -259,6 +271,7 @@ class EditorPdf:
         self._crea_scheda_testo()
         self._crea_area_pagine()
         self._crea_scorciatoie()
+        self._aggiorna_annulla()
         self._mostra_info_font(None)
 
     def _crea_barra_strumenti(self) -> None:
@@ -279,6 +292,9 @@ class EditorPdf:
         pulsante(" Apri", "apri", self._apri_pdf, "Apri un PDF (Ctrl+O)")
         pulsante(" Salva", "salva", self._scorciatoia_salva, "Salva le modifiche (Ctrl+S)")
         pulsante(" Stampa", "stampa", self._stampa, "Stampa (Ctrl+P)")
+        separatore()
+        self.pulsante_annulla = pulsante("", "annulla", self._annulla, "Annulla (Ctrl+Z)")
+        self.pulsante_ripeti = pulsante("", "ripeti", self._ripeti, "Ripeti (Ctrl+Y)")
         separatore()
 
         for valore, testo, icona, suggerimento in (
@@ -428,6 +444,14 @@ class EditorPdf:
         for sequenza in ("<Control-p>", "<Control-P>"):
             self.finestra.bind(sequenza, self._stampa)
         self.finestra.bind("<Control-0>", lambda _evento: self._zoom_adatta())
+        for sequenza in ("<Control-z>", "<Control-Z>"):
+            self.finestra.bind(sequenza, self._annulla)
+        for sequenza in ("<Control-y>", "<Control-Y>", "<Control-Shift-Z>"):
+            self.finestra.bind(sequenza, self._ripeti)
+        for sequenza in ("<Control-c>", "<Control-C>"):
+            self.finestra.bind(sequenza, self._copia)
+        for sequenza in ("<Control-v>", "<Control-V>"):
+            self.finestra.bind(sequenza, self._incolla)
         for sequenza in ("<Control-e>", "<Control-E>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
         for sequenza in ("<Control-t>", "<Control-T>"):
@@ -489,6 +513,11 @@ class EditorPdf:
         self.percorso_originale = percorso
         self.percorso_salvataggio = None
         self.modificato = False
+        self.cronologia.clear()
+        self.rifai.clear()
+        self._cronologia_salvata = 0
+        self.ultima_posizione = None
+        self._aggiorna_annulla()
         self.zoom = 1.0
         self._mostra_info_font(None)
         self._disponi_pagine()
@@ -847,6 +876,7 @@ class EditorPdf:
 
     def _movimento_mouse(self, evento) -> None:
         posizione = self._posizione_pagina(evento)
+        self.ultima_posizione = posizione
         self.canvas.delete("evidenzia")
         if posizione is None:
             self.canvas.configure(cursor="")
@@ -1027,11 +1057,8 @@ class EditorPdf:
                 editor["campo"].focus_set()
                 return
 
-            self.documento.close()
-            self.documento = nuovo_documento
-            self.modificato = True
             self._chiudi_editor()
-            self._invalida_pagina(editor["pagina"])
+            self._sostituisci_documento(nuovo_documento, editor["pagina"])
             if bersaglio is None and usato_standard:
                 self.stato.set(
                     "Testo aggiunto. Il font del PDF non contiene tutti questi caratteri: "
@@ -1041,6 +1068,124 @@ class EditorPdf:
                 self.stato.set("Modifica applicata. Usa «Salva copia…» o Ctrl+S per salvare il PDF modificato.")
         finally:
             self._editor_occupato = False
+
+    # ------------------------------------------------------------------ annulla, ripeti, copia e incolla
+
+    LIMITE_CRONOLOGIA = 50
+
+    def _sostituisci_documento(self, nuovo_documento: pymupdf.Document, pagina: int | None) -> None:
+        """Applica una modifica e ne conserva la versione precedente per Ctrl+Z."""
+        self.cronologia.append(self.documento.tobytes())
+        if len(self.cronologia) > self.LIMITE_CRONOLOGIA:
+            del self.cronologia[0]
+            self._cronologia_salvata -= 1
+        self.rifai.clear()
+        self.documento.close()
+        self.documento = nuovo_documento
+        self.modificato = True
+        self._aggiorna_annulla()
+        if pagina is None:
+            self._invalida_tutte()
+        else:
+            self._invalida_pagina(pagina)
+
+    def _invalida_tutte(self) -> None:
+        for indice in list(self.immagini):
+            self.canvas.delete(f"immagine{indice}")
+        self.immagini.clear()
+        self.parole.clear()
+        self.ultimo_testo = None
+        self._pianifica_render()
+
+    def _aggiorna_annulla(self) -> None:
+        if hasattr(self, "pulsante_annulla"):
+            self.pulsante_annulla.state(["!disabled"] if self.cronologia else ["disabled"])
+            self.pulsante_ripeti.state(["!disabled"] if self.rifai else ["disabled"])
+
+    def _ripristina(self, da: list[bytes], verso: list[bytes]) -> bool:
+        if self.documento is None or not da:
+            return False
+        verso.append(self.documento.tobytes())
+        dati = da.pop()
+        self.documento.close()
+        self.documento = pymupdf.open(stream=dati, filetype="pdf")
+        self.modificato = len(self.cronologia) != self._cronologia_salvata
+        self._aggiorna_annulla()
+        self._invalida_tutte()
+        return True
+
+    @staticmethod
+    def _focus_su_testo(widget) -> bool:
+        """Vero se il cursore è in una casella di testo (lì Ctrl+C/V/Z restano quelli normali)."""
+        return isinstance(widget, (tk.Entry, ttk.Entry, tk.Text))
+
+    def _annulla(self, _evento=None) -> str | None:
+        if self.editor is not None:
+            # Con la casella aperta, Ctrl+Z ripristina il testo di partenza della casella.
+            campo = self.editor["campo"]
+            campo.delete(0, "end")
+            campo.insert(0, self.editor["valore_iniziale"])
+            return "break"
+        if self._focus_su_testo(self.finestra.focus_get()):
+            return None
+        if self._ripristina(self.cronologia, self.rifai):
+            self.stato.set("Modifica annullata. Ctrl+Y per ripeterla.")
+        else:
+            self.stato.set("Niente da annullare.")
+        return "break"
+
+    def _ripeti(self, _evento=None) -> str | None:
+        if self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
+            return None
+        if self._ripristina(self.rifai, self.cronologia):
+            self.stato.set("Modifica ripetuta.")
+        else:
+            self.stato.set("Niente da ripetere.")
+        return "break"
+
+    def _copia(self, _evento=None) -> str | None:
+        """Ctrl+C: copia negli appunti la parola sotto il mouse e ne prende lo stile per incollarla."""
+        if self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
+            return None  # copia normale dentro la casella di testo
+        testo = None
+        if self.ultima_posizione is not None:
+            testo = self._testo_sotto(*self.ultima_posizione)
+        if testo is None:
+            self.stato.set("Porta il mouse su una parola del PDF e premi Ctrl+C per copiarla.")
+            return "break"
+        self.finestra.clipboard_clear()
+        self.finestra.clipboard_append(testo.testo)
+        self._applica_stile(testo)
+        self.stato.set(f"Copiato «{testo.testo}» con il suo stile: porta il mouse dove vuoi e premi Ctrl+V per incollarlo.")
+        return "break"
+
+    def _incolla(self, _evento=None) -> str | None:
+        """Ctrl+V: incolla il testo degli appunti nel punto del mouse, con lo stile «Testo da aggiungere»."""
+        if self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
+            return None  # incolla normale dentro la casella di testo
+        if self.documento is None:
+            return "break"
+        try:
+            testo = self.finestra.clipboard_get()
+        except tk.TclError:
+            testo = ""
+        testo = testo.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+        if not testo.strip():
+            self.stato.set("Gli appunti non contengono testo da incollare.")
+            return "break"
+        if self.ultima_posizione is None:
+            self.stato.set("Porta il mouse sul punto della pagina in cui incollare, poi premi Ctrl+V.")
+            return "break"
+        indice, x, y = self.ultima_posizione
+        try:
+            nuovo_documento, usato_standard = aggiungi_testo(self.documento, indice, (x, y), testo, self._stile_nuovo())
+        except Exception as errore:
+            messagebox.showerror("Incolla non riuscito", str(errore), parent=self.finestra)
+            return "break"
+        self._sostituisci_documento(nuovo_documento, indice)
+        avviso = " (font standard: il font del PDF non ha tutti i caratteri)" if usato_standard else ""
+        self.stato.set(f"Testo incollato{avviso}. Ctrl+Z per annullare.")
+        return "break"
 
     # ------------------------------------------------------------------ salvataggio e chiusura
 
@@ -1065,6 +1210,7 @@ class EditorPdf:
             messagebox.showerror("Salvataggio non riuscito", str(errore))
             return False
         self.modificato = False
+        self._cronologia_salvata = len(self.cronologia)
         self.percorso_salvataggio = destinazione
         self.stato.set(f"Copia salvata: {destinazione}   (Ctrl+S per aggiornarla)")
         if conferma:
