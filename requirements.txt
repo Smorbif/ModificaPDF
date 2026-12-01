@@ -1,3 +1,4 @@
 PyMuPDF>=1.24,<2
 Pillow>=10,<13
 sv-ttk>=2.6,<3
+pyHanko>=0.25,<1

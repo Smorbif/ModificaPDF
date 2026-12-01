@@ -34,6 +34,7 @@ except ModuleNotFoundError as errore:
     finestra_errore.destroy()
     raise SystemExit(1)
 
+import firma
 from icone import crea_icona
 from pdf_replacer import (
     FAMIGLIE_STANDARD,
@@ -41,8 +42,12 @@ from pdf_replacer import (
     caratteri_in_area,
     elimina_caratteri,
     modifica_riga,
+    conta_pagine,
+    elimina_pagina,
+    sposta_pagina,
     righe_testo,
     testo_selezionato,
+    unisci_pdf,
     StileTesto,
     TestoPdf,
     aggiungi_testo,
@@ -118,6 +123,623 @@ class Suggerimento:
             self._finestra = None
 
 
+class PannelloPagine:
+    """Miniature delle pagine a sinistra: clic per andare alla pagina, trascina o ↑/↓ per spostarla."""
+
+    LARGHEZZA = 132
+
+    def __init__(self, editor: "EditorPdf", genitore) -> None:
+        self.editor = editor
+        scala = editor.scala_ui
+        self.larghezza = round(self.LARGHEZZA * scala)
+        self.margine = round(14 * scala)
+        self.spazio = round(26 * scala)
+        self.selezionata = 0
+        self.corrente = 0
+        self.posizioni: list[tuple[int, int, int]] = []  # (y, larghezza, altezza) di ogni miniatura
+        self.immagini: dict[int, ImageTk.PhotoImage] = {}
+        self._trascina: dict | None = None
+        self._pianificato = False
+
+        cornice = ttk.Frame(genitore, style="Barra.TFrame")
+        cornice.pack(side="left", fill="y")
+        intestazione = ttk.Frame(cornice, style="Barra.TFrame", padding=(10, 6, 6, 4))
+        intestazione.pack(fill="x")
+        ttk.Label(intestazione, text="PAGINE", style="InfoTitolo.TLabel", background=COLORE_BARRA).pack(side="left")
+        icone = editor.icone
+        for icona, comando, aiuto in (
+            ("elimina", self._elimina, "Elimina la pagina selezionata (Ctrl+Z per annullare)"),
+            ("giu", lambda: self._sposta(1), "Sposta la pagina selezionata giù"),
+            ("su", lambda: self._sposta(-1), "Sposta la pagina selezionata su"),
+        ):
+            pulsante = ttk.Button(intestazione, image=icone[icona], style="Toolbutton", command=comando)
+            pulsante.pack(side="right")
+            Suggerimento(pulsante, aiuto)
+        contenitore = ttk.Frame(cornice, style="Barra.TFrame")
+        contenitore.pack(fill="both", expand=True)
+        larghezza_canvas = self.larghezza + 2 * self.margine
+        self.canvas = tk.Canvas(contenitore, width=larghezza_canvas, background=COLORE_BARRA,
+                                highlightthickness=0, yscrollincrement=20)
+        barra = ttk.Scrollbar(contenitore, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=lambda a, b: (barra.set(a, b), self._pianifica()))
+        self.canvas.pack(side="left", fill="y")
+        barra.pack(side="left", fill="y")
+        tk.Frame(genitore, width=1, background=COLORE_BORDO).pack(side="left", fill="y")
+        self.canvas.bind("<ButtonPress-1>", self._premi)
+        self.canvas.bind("<B1-Motion>", self._muovi)
+        self.canvas.bind("<ButtonRelease-1>", self._rilascia)
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-e.delta / 40), "units"))
+        self.canvas.bind("<Button-4>", lambda _e: self.canvas.yview_scroll(-3, "units"))
+        self.canvas.bind("<Button-5>", lambda _e: self.canvas.yview_scroll(3, "units"))
+        self.canvas.bind("<Configure>", lambda _e: self._pianifica())
+
+    # -------------------------------------------------------------- disegno
+    def ricostruisci(self) -> None:
+        documento = self.editor.documento
+        self.canvas.delete("all")
+        self.immagini.clear()
+        self.posizioni = []
+        if documento is None:
+            return
+        y = self.margine
+        for pagina in documento:
+            rapporto = pagina.rect.height / max(1, pagina.rect.width)
+            larghezza = self.larghezza
+            altezza = round(larghezza * rapporto)
+            if altezza > self.larghezza * 1.6:  # pagine molto lunghe: limita l'altezza
+                altezza = round(self.larghezza * 1.6)
+                larghezza = round(altezza / rapporto)
+            self.posizioni.append((y, larghezza, altezza))
+            y += altezza + self.spazio
+        self.selezionata = min(self.selezionata, documento.page_count - 1)
+        for indice, (y, larghezza, altezza) in enumerate(self.posizioni):
+            x = self.margine + (self.larghezza - larghezza) // 2
+            self.canvas.create_rectangle(x - 4, y - 4, x + larghezza + 4, y + altezza + 4, outline="", width=2,
+                                         tags=("cornice", f"cornice{indice}"))
+            self.canvas.create_rectangle(x, y, x + larghezza, y + altezza, fill="white", outline="#d0d3d8",
+                                         tags=(f"foglio{indice}",))
+            self.canvas.create_text(self.margine + self.larghezza // 2, y + altezza + 11, text=str(indice + 1),
+                                    fill=COLORE_TESTO_SECONDARIO, font=self.editor.font_ui, tags=(f"numero{indice}",))
+        self.canvas.configure(scrollregion=(0, 0, self.larghezza + 2 * self.margine, y))
+        self._evidenzia()
+        self._pianifica()
+
+    def aggiorna_pagina(self, indice: int) -> None:
+        if indice in self.immagini:
+            self.canvas.delete(f"miniatura{indice}")
+            del self.immagini[indice]
+        self._pianifica()
+
+    def _pianifica(self) -> None:
+        if not self._pianificato:
+            self._pianificato = True
+            self.canvas.after_idle(self._renderizza_visibili)
+
+    def _renderizza_visibili(self) -> None:
+        self._pianificato = False
+        documento = self.editor.documento
+        if documento is None or not self.posizioni:
+            return
+        alto = self.canvas.canvasy(0)
+        basso = alto + max(1, self.canvas.winfo_height())
+        for indice, (y, larghezza, altezza) in enumerate(self.posizioni):
+            if y + altezza < alto - 200 or y > basso + 200 or indice in self.immagini:
+                continue
+            if indice >= documento.page_count:
+                break
+            pagina = documento[indice]
+            scala = larghezza / pagina.rect.width
+            pixmap = pagina.get_pixmap(matrix=pymupdf.Matrix(scala, scala), alpha=False)
+            foto = ImageTk.PhotoImage(Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples))
+            self.immagini[indice] = foto
+            x = self.margine + (self.larghezza - larghezza) // 2
+            self.canvas.create_image(x, y, image=foto, anchor="nw", tags=(f"miniatura{indice}",))
+        self.canvas.tag_raise("indicatore")
+
+    def _evidenzia(self) -> None:
+        self.canvas.itemconfigure("cornice", outline="", fill="")
+        self.canvas.itemconfigure(f"cornice{self.corrente}", outline="#c9d6ea")
+        self.canvas.itemconfigure(f"cornice{self.selezionata}", outline=COLORE_ACCENTO)
+
+    def segna_corrente(self, indice: int) -> None:
+        if indice != self.corrente:
+            self.corrente = indice
+            self._evidenzia()
+
+    def seleziona(self, indice: int, scorri: bool = True) -> None:
+        if not self.posizioni:
+            return
+        self.selezionata = max(0, min(indice, len(self.posizioni) - 1))
+        self._evidenzia()
+        y, _, altezza = self.posizioni[self.selezionata]
+        alto = self.canvas.canvasy(0)
+        visibile = self.canvas.winfo_height()
+        totale = self.posizioni[-1][0] + self.posizioni[-1][2] + self.spazio
+        if y < alto or y + altezza > alto + visibile:
+            self.canvas.yview_moveto(max(0.0, (y - self.margine) / max(1, totale)))
+        if scorri:
+            self.editor.vai_a_pagina(self.selezionata)
+
+    # -------------------------------------------------------------- interazione
+    def _indice_in(self, y: float) -> int | None:
+        for indice, (y0, _, altezza) in enumerate(self.posizioni):
+            if y0 - self.spazio / 2 <= y <= y0 + altezza + self.spazio / 2:
+                return indice
+        return None
+
+    def _destinazione(self, y: float) -> int:
+        """Posizione finale (0…n-1) della pagina trascinata, in base al punto di rilascio."""
+        for indice, (y0, _, altezza) in enumerate(self.posizioni):
+            if y < y0 + altezza / 2:
+                return indice
+        return len(self.posizioni)
+
+    def _premi(self, evento) -> None:
+        y = self.canvas.canvasy(evento.y)
+        indice = self._indice_in(y)
+        if indice is None:
+            return
+        self._trascina = {"da": indice, "y": evento.y, "attivo": False}
+        self.seleziona(indice)
+
+    def _muovi(self, evento) -> None:
+        if self._trascina is None:
+            return
+        if not self._trascina["attivo"] and abs(evento.y - self._trascina["y"]) < 6:
+            return
+        self._trascina["attivo"] = True
+        self.canvas.configure(cursor="fleur")
+        y = self.canvas.canvasy(evento.y)
+        posizione = self._destinazione(y)
+        if posizione < len(self.posizioni):
+            linea = self.posizioni[posizione][0] - self.spazio // 2 + 2
+        else:
+            ultimo = self.posizioni[-1]
+            linea = ultimo[0] + ultimo[2] + self.spazio // 2
+        self.canvas.delete("indicatore")
+        self.canvas.create_line(self.margine - 6, linea, self.margine + self.larghezza + 6, linea,
+                                fill=COLORE_ACCENTO, width=3, tags="indicatore")
+        # Scorrimento automatico vicino ai bordi.
+        if evento.y < 30:
+            self.canvas.yview_scroll(-1, "units")
+        elif evento.y > self.canvas.winfo_height() - 30:
+            self.canvas.yview_scroll(1, "units")
+
+    def _rilascia(self, evento) -> None:
+        stato, self._trascina = self._trascina, None
+        self.canvas.delete("indicatore")
+        self.canvas.configure(cursor="")
+        if not stato or not stato["attivo"]:
+            return
+        da = stato["da"]
+        posizione = self._destinazione(self.canvas.canvasy(evento.y))
+        a = posizione - 1 if posizione > da else posizione
+        if a != da:
+            self.editor.sposta_pagina(da, a)
+
+    def _sposta(self, verso: int) -> None:
+        if not self.posizioni:
+            return
+        a = self.selezionata + verso
+        if 0 <= a < len(self.posizioni):
+            self.editor.sposta_pagina(self.selezionata, a)
+
+    def _elimina(self) -> None:
+        if self.posizioni:
+            self.editor.elimina_pagina(self.selezionata)
+
+
+class FinestraFirma:
+    """Crea la firma (dal nome, disegnata o da immagine) e, se vuoi, scegli il certificato."""
+
+    LARGHEZZA_DISEGNO = 520
+    ALTEZZA_DISEGNO = 170
+
+    def __init__(self, editor: "EditorPdf") -> None:
+        self.editor = editor
+        self.tratti: list[list[tuple[float, float]]] = []
+        self.immagine_caricata = None
+        self.salvata = firma.carica_firma_salvata()
+        self._anteprime: dict[str, ImageTk.PhotoImage] = {}
+        self._attesa = None
+
+        self.finestra = finestra = tk.Toplevel(editor.finestra)
+        finestra.title("Firma il documento")
+        finestra.transient(editor.finestra)
+        finestra.configure(background=COLORE_SFONDO)
+        finestra.resizable(False, False)
+        corpo = ttk.Frame(finestra, padding=16)
+        corpo.pack(fill="both", expand=True)
+        ttk.Label(corpo, text="Firma il documento", font=(editor.font_ui[0], 14, "bold")).pack(anchor="w")
+        ttk.Label(corpo, text="Crea la firma, poi clicca sulla pagina nel punto in cui metterla.",
+                  foreground=COLORE_TESTO_SECONDARIO).pack(anchor="w", pady=(2, 10))
+
+        self.schede = ttk.Notebook(corpo)
+        self.schede.pack(fill="x")
+        if self.salvata is not None:
+            self._scheda_salvata()
+        self._scheda_nome()
+        self._scheda_disegna()
+        self._scheda_immagine()
+
+        opzioni = ttk.Frame(corpo, padding=(0, 10, 0, 0))
+        opzioni.pack(fill="x")
+        ttk.Label(opzioni, text="Colore").pack(side="left", padx=(0, 8))
+        self.var_colore = tk.StringVar(value="Blu")
+        for nome in firma.COLORI_FIRMA:
+            ttk.Radiobutton(opzioni, text=nome, value=nome, variable=self.var_colore,
+                            command=self._aggiorna_anteprime).pack(side="left", padx=(0, 10))
+        self.var_ricorda = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opzioni, text="Ricorda questa firma su questo computer",
+                        variable=self.var_ricorda).pack(side="right")
+
+        ttk.Separator(corpo).pack(fill="x", pady=12)
+        self.var_certificato = tk.BooleanVar(value=False)
+        ttk.Checkbutton(corpo, text="Firma anche digitalmente con un certificato (.p12 / .pfx)",
+                        variable=self.var_certificato, command=self._mostra_certificato).pack(anchor="w")
+        self.riquadro_cert = ttk.Frame(corpo, padding=(24, 8, 0, 0))
+        self.var_file = tk.StringVar()
+        self.var_password = tk.StringVar()
+        self.var_motivo = tk.StringVar(value="Approvazione del documento")
+        self.var_luogo = tk.StringVar()
+        righe = (("Certificato", self.var_file), ("Password", self.var_password),
+                 ("Motivo", self.var_motivo), ("Luogo", self.var_luogo))
+        for riga, (etichetta, variabile) in enumerate(righe):
+            ttk.Label(self.riquadro_cert, text=etichetta).grid(row=riga, column=0, sticky="w", padx=(0, 10), pady=3)
+            campo = ttk.Entry(self.riquadro_cert, textvariable=variabile, width=44,
+                              show="•" if etichetta == "Password" else "")
+            campo.grid(row=riga, column=1, sticky="ew", pady=3)
+        ttk.Button(self.riquadro_cert, text="Sfoglia…", command=self._scegli_certificato).grid(
+            row=0, column=2, padx=(8, 0))
+        ttk.Label(self.riquadro_cert, foreground=COLORE_TESTO_SECONDARIO, wraplength=520, justify="left",
+                  text="Il PDF firmato viene salvato subito in un nuovo file. Dopo la firma digitale non "
+                       "modificarlo più: ogni modifica renderebbe la firma non valida.").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        self.piede = ttk.Frame(corpo, padding=(0, 14, 0, 0))
+        self.piede.pack(fill="x")
+        ttk.Button(self.piede, text=" Posiziona sulla pagina", image=editor.icone["firma"], compound="left",
+                   style="Accent.TButton", command=self._conferma).pack(side="right")
+        ttk.Button(self.piede, text="Annulla", command=finestra.destroy).pack(side="right", padx=(0, 8))
+        finestra.bind("<Escape>", lambda _evento: finestra.destroy())
+        self._aggiorna_anteprime()
+        finestra.grab_set()
+        self.campo_nome.focus_set() if self.salvata is None else finestra.focus_set()
+
+    # -------------------------------------------------------------- schede
+    def _scheda_salvata(self) -> None:
+        scheda = ttk.Frame(self.schede, padding=12)
+        self.schede.add(scheda, text="Firma salvata")
+        self.etichetta_salvata = ttk.Label(scheda)
+        self.etichetta_salvata.pack(pady=(10, 10))
+        ttk.Button(scheda, text="Dimentica questa firma", command=self._dimentica).pack()
+
+    def _scheda_nome(self) -> None:
+        scheda = ttk.Frame(self.schede, padding=12)
+        self.scheda_nome = scheda
+        self.schede.add(scheda, text="Scrivi il nome")
+        riga = ttk.Frame(scheda)
+        riga.pack(fill="x")
+        ttk.Label(riga, text="Nome e cognome").pack(side="left", padx=(0, 10))
+        self.var_nome = tk.StringVar()
+        self.campo_nome = ttk.Entry(riga, textvariable=self.var_nome, width=36)
+        self.campo_nome.pack(side="left", fill="x", expand=True)
+        self.var_nome.trace_add("write", lambda *_a: self._pianifica_anteprime())
+        griglia = ttk.Frame(scheda, padding=(0, 10, 0, 0))
+        griglia.pack(fill="x")
+        self.var_stile = tk.StringVar(value=next(iter(firma.STILI_NOME)))
+        self.scelte_stile: dict[str, ttk.Radiobutton] = {}
+        for numero, stile in enumerate(firma.STILI_NOME):
+            scelta = ttk.Radiobutton(griglia, text=stile, value=stile, variable=self.var_stile, compound="top",
+                                     style="Modalita.Toolbutton")
+            scelta.grid(row=numero // 2, column=numero % 2, sticky="nsew", padx=4, pady=4)
+            griglia.columnconfigure(numero % 2, weight=1, uniform="stili")
+            self.scelte_stile[stile] = scelta
+
+    def _scheda_disegna(self) -> None:
+        scheda = ttk.Frame(self.schede, padding=12)
+        self.scheda_disegna = scheda
+        self.schede.add(scheda, text="Disegna")
+        self.lavagna = tk.Canvas(scheda, width=self.LARGHEZZA_DISEGNO, height=self.ALTEZZA_DISEGNO,
+                                 background="white", highlightthickness=1, highlightbackground=COLORE_BORDO,
+                                 cursor="pencil")
+        self.lavagna.pack()
+        y = self.ALTEZZA_DISEGNO - 40
+        self.lavagna.create_line(24, y, self.LARGHEZZA_DISEGNO - 24, y, fill="#c8ccd2", dash=(4, 3))
+        self.lavagna.create_text(28, y + 14, text="Firma qui con il mouse", anchor="w", fill="#9aa0a8")
+        self.lavagna.bind("<ButtonPress-1>", self._inizia_tratto)
+        self.lavagna.bind("<B1-Motion>", self._continua_tratto)
+        ttk.Button(scheda, text="Cancella", command=self._cancella_disegno).pack(anchor="e", pady=(8, 0))
+
+    def _scheda_immagine(self) -> None:
+        scheda = ttk.Frame(self.schede, padding=12)
+        self.scheda_immagine = scheda
+        self.schede.add(scheda, text="Carica immagine")
+        ttk.Label(scheda, text="Foto o scansione della tua firma su fondo chiaro (PNG o JPG): "
+                               "lo sfondo diventa trasparente.", foreground=COLORE_TESTO_SECONDARIO).pack(anchor="w")
+        ttk.Button(scheda, text=" Scegli immagine…", image=self.editor.icone["apri"], compound="left",
+                   command=self._carica_immagine).pack(anchor="w", pady=(8, 8))
+        self.etichetta_immagine = ttk.Label(scheda)
+        self.etichetta_immagine.pack()
+
+    # -------------------------------------------------------------- azioni
+    def _colore(self) -> tuple[int, int, int]:
+        return firma.COLORI_FIRMA[self.var_colore.get()]
+
+    def _foto(self, chiave: str, immagine, lato_max: tuple[int, int]):
+        if immagine is None:
+            return ""
+        copia = immagine.copy()
+        copia.thumbnail(lato_max, Image.LANCZOS)
+        sfondo = Image.new("RGBA", copia.size, (255, 255, 255, 255))
+        sfondo.alpha_composite(copia)
+        self._anteprime[chiave] = ImageTk.PhotoImage(sfondo)
+        return self._anteprime[chiave]
+
+    def _pianifica_anteprime(self) -> None:
+        if self._attesa is not None:
+            self.finestra.after_cancel(self._attesa)
+        self._attesa = self.finestra.after(150, self._aggiorna_anteprime)
+
+    def _aggiorna_anteprime(self) -> None:
+        self._attesa = None
+        colore = self._colore()
+        nome = self.var_nome.get().strip() or "Nome Cognome"
+        for stile, scelta in self.scelte_stile.items():
+            scelta.configure(image=self._foto("stile_" + stile, firma.immagine_da_nome(nome, stile, colore),
+                                              (240, 70)))
+        if self.salvata is not None:
+            self.etichetta_salvata.configure(image=self._foto("salvata", firma.ricolora(self.salvata, colore),
+                                                              (480, 140)))
+        if self.immagine_caricata is not None:
+            self.etichetta_immagine.configure(image=self._foto(
+                "caricata", firma.ricolora(self.immagine_caricata, colore), (480, 140)))
+        for tratto_id in self.lavagna.find_withtag("tratto"):
+            self.lavagna.itemconfigure(tratto_id, fill="#%02x%02x%02x" % colore)
+
+    def _inizia_tratto(self, evento) -> None:
+        self.tratti.append([(evento.x, evento.y)])
+        colore = "#%02x%02x%02x" % self._colore()
+        self.lavagna.create_oval(evento.x - 1, evento.y - 1, evento.x + 1, evento.y + 1, fill=colore, outline="",
+                                 tags="tratto")
+
+    def _continua_tratto(self, evento) -> None:
+        if not self.tratti:
+            return
+        x0, y0 = self.tratti[-1][-1]
+        self.tratti[-1].append((evento.x, evento.y))
+        self.lavagna.create_line(x0, y0, evento.x, evento.y, width=2.6, capstyle="round", smooth=True,
+                                 fill="#%02x%02x%02x" % self._colore(), tags="tratto")
+
+    def _cancella_disegno(self) -> None:
+        self.tratti.clear()
+        self.lavagna.delete("tratto")
+
+    def _carica_immagine(self) -> None:
+        percorso = filedialog.askopenfilename(parent=self.finestra, title="Immagine della firma",
+                                              filetypes=[("Immagini", "*.png *.jpg *.jpeg *.bmp *.gif"),
+                                                         ("Tutti i file", "*.*")])
+        if not percorso:
+            return
+        try:
+            immagine = firma.immagine_da_file(percorso)
+        except Exception as errore:
+            messagebox.showerror("Immagine non valida", str(errore), parent=self.finestra)
+            return
+        if immagine is None:
+            messagebox.showerror("Immagine non valida", "Nell'immagine non si vede nessuna firma.",
+                                 parent=self.finestra)
+            return
+        self.immagine_caricata = immagine
+        self._aggiorna_anteprime()
+
+    def _dimentica(self) -> None:
+        firma.dimentica_firma()
+        self.salvata = None
+        self.schede.forget(0)
+
+    def _mostra_certificato(self) -> None:
+        if self.var_certificato.get():
+            self.riquadro_cert.pack(fill="x", before=self.piede)
+        else:
+            self.riquadro_cert.pack_forget()
+
+    def _scegli_certificato(self) -> None:
+        percorso = filedialog.askopenfilename(parent=self.finestra, title="Certificato di firma",
+                                              filetypes=[("Certificati", "*.p12 *.pfx"), ("Tutti i file", "*.*")])
+        if percorso:
+            self.var_file.set(percorso)
+
+    def immagine_scelta(self):
+        """Immagine della firma della scheda attiva (None se non è stata creata)."""
+        colore = self._colore()
+        scheda = self.schede.nametowidget(self.schede.select())
+        if scheda is self.scheda_nome:
+            return firma.immagine_da_nome(self.var_nome.get(), self.var_stile.get(), colore)
+        if scheda is self.scheda_disegna:
+            return firma.immagine_da_tratti(self.tratti, self.LARGHEZZA_DISEGNO, self.ALTEZZA_DISEGNO, colore)
+        if scheda is self.scheda_immagine:
+            return firma.ricolora(self.immagine_caricata, colore) if self.immagine_caricata else None
+        return firma.ricolora(self.salvata, colore) if self.salvata else None
+
+    def _conferma(self) -> None:
+        immagine = self.immagine_scelta()
+        if immagine is None:
+            messagebox.showinfo("Firma mancante", "Scrivi il nome, disegna la firma o carica un'immagine.",
+                                parent=self.finestra)
+            return
+        firmatario = None
+        if self.var_certificato.get():
+            percorso = self.var_file.get().strip()
+            if not percorso or not Path(percorso).is_file():
+                messagebox.showerror("Certificato mancante", "Scegli il file del certificato (.p12 o .pfx).",
+                                     parent=self.finestra)
+                return
+            try:
+                firmatario = firma.carica_certificato(percorso, self.var_password.get())
+            except Exception as errore:
+                messagebox.showerror("Certificato non valido", str(errore), parent=self.finestra)
+                return
+        if self.var_ricorda.get():
+            try:
+                firma.salva_firma(immagine)
+            except OSError:
+                pass
+        self.finestra.grab_release()
+        self.finestra.destroy()
+        self.editor.inizia_firma(immagine, firmatario, self.var_motivo.get().strip(), self.var_luogo.get().strip())
+
+
+class FinestraUnisci:
+    """Finestra per scegliere e ordinare i PDF da unire."""
+
+    def __init__(self, editor: "EditorPdf") -> None:
+        self.editor = editor
+        self.voci: list[dict] = []
+        self.finestra = finestra = tk.Toplevel(editor.finestra)
+        finestra.title("Unisci PDF")
+        finestra.transient(editor.finestra)
+        finestra.configure(background=COLORE_SFONDO)
+        finestra.minsize(620, 380)
+        finestra.geometry("720x440")
+
+        corpo = ttk.Frame(finestra, padding=16)
+        corpo.pack(fill="both", expand=True)
+        ttk.Label(corpo, text="Unisci PDF", font=(editor.font_ui[0], 14, "bold")).pack(anchor="w")
+        ttk.Label(corpo, text="Aggiungi i PDF e mettili nell'ordine in cui devono comparire. "
+                              "Il risultato si apre nell'editor: poi lo salvi con Ctrl+S.",
+                  foreground=COLORE_TESTO_SECONDARIO, wraplength=660, justify="left").pack(anchor="w", pady=(2, 10))
+
+        centro = ttk.Frame(corpo)
+        centro.pack(fill="both", expand=True)
+        centro.columnconfigure(0, weight=1)
+        centro.rowconfigure(0, weight=1)
+        self.elenco = ttk.Treeview(centro, columns=("nome", "pagine", "cartella"), show="headings",
+                                   selectmode="extended")
+        for colonna, titolo, larghezza, ancora in (("nome", "File", 240, "w"), ("pagine", "Pagine", 70, "center"),
+                                                    ("cartella", "Cartella", 260, "w")):
+            self.elenco.heading(colonna, text=titolo, anchor=ancora)
+            self.elenco.column(colonna, width=larghezza, anchor=ancora, stretch=colonna != "pagine")
+        self.elenco.grid(row=0, column=0, sticky="nsew")
+        barra = ttk.Scrollbar(centro, orient="vertical", command=self.elenco.yview)
+        barra.grid(row=0, column=1, sticky="ns")
+        self.elenco.configure(yscrollcommand=barra.set)
+        self.elenco.bind("<<TreeviewSelect>>", lambda _evento: self._aggiorna())
+        self.elenco.bind("<Delete>", lambda _evento: self._rimuovi())
+
+        laterale = ttk.Frame(centro, padding=(12, 0, 0, 0))
+        laterale.grid(row=0, column=2, sticky="n")
+        icone = editor.icone
+        ttk.Button(laterale, text=" Aggiungi PDF…", image=icone["apri"], compound="left",
+                   command=self._aggiungi).pack(fill="x")
+        self.pulsante_su = ttk.Button(laterale, text=" Sposta su", image=icone["su"], compound="left",
+                                      command=lambda: self._sposta(-1))
+        self.pulsante_su.pack(fill="x", pady=(14, 4))
+        self.pulsante_giu = ttk.Button(laterale, text=" Sposta giù", image=icone["giu"], compound="left",
+                                       command=lambda: self._sposta(1))
+        self.pulsante_giu.pack(fill="x")
+        self.pulsante_rimuovi = ttk.Button(laterale, text=" Rimuovi", image=icone["rimuovi"], compound="left",
+                                           command=self._rimuovi)
+        self.pulsante_rimuovi.pack(fill="x", pady=(14, 0))
+
+        piede = ttk.Frame(corpo, padding=(0, 14, 0, 0))
+        piede.pack(fill="x")
+        self.riepilogo = ttk.Label(piede, foreground=COLORE_TESTO_SECONDARIO)
+        self.riepilogo.pack(side="left")
+        self.pulsante_unisci = ttk.Button(piede, text=" Unisci e apri", image=icone["unisci"], compound="left",
+                                          style="Accent.TButton", command=self._unisci)
+        self.pulsante_unisci.pack(side="right")
+        ttk.Button(piede, text="Annulla", command=finestra.destroy).pack(side="right", padx=(0, 8))
+        finestra.bind("<Escape>", lambda _evento: finestra.destroy())
+
+        if editor.documento is not None and editor.percorso_originale is not None:
+            nome = editor.percorso_originale.name + (" (aperto, con le modifiche)" if editor.modificato else " (aperto)")
+            self.voci.append({"nome": nome, "percorso": None, "documento": editor.documento,
+                              "pagine": editor.documento.page_count, "cartella": str(editor.percorso_originale.parent)})
+        self._ridisegna()
+        finestra.grab_set()
+        finestra.focus_set()
+        if not self.voci:
+            finestra.after(50, self._aggiungi)
+
+    def _ridisegna(self, selezionati: list[int] | None = None) -> None:
+        self.elenco.delete(*self.elenco.get_children())
+        for indice, voce in enumerate(self.voci):
+            self.elenco.insert("", "end", iid=str(indice), values=(voce["nome"], voce["pagine"], voce["cartella"]))
+        for indice in selezionati or []:
+            self.elenco.selection_add(str(indice))
+        self._aggiorna()
+
+    def _selezionati(self) -> list[int]:
+        return sorted(int(iid) for iid in self.elenco.selection())
+
+    def _aggiorna(self) -> None:
+        selezionati = self._selezionati()
+        totale = sum(voce["pagine"] for voce in self.voci)
+        self.riepilogo.configure(text=f"{len(self.voci)} PDF · {totale} pagine in totale")
+        self.pulsante_unisci.state(["!disabled"] if len(self.voci) >= 2 else ["disabled"])
+        self.pulsante_rimuovi.state(["!disabled"] if selezionati else ["disabled"])
+        self.pulsante_su.state(["!disabled"] if selezionati and selezionati[0] > 0 else ["disabled"])
+        self.pulsante_giu.state(["!disabled"] if selezionati and selezionati[-1] < len(self.voci) - 1
+                                else ["disabled"])
+
+    def _aggiungi(self) -> None:
+        cartella = self.voci[-1]["cartella"] if self.voci else None
+        percorsi = filedialog.askopenfilenames(parent=self.finestra, title="Scegli i PDF da unire",
+                                               initialdir=cartella, filetypes=[("File PDF", "*.pdf")])
+        errori = []
+        for percorso in percorsi:
+            try:
+                pagine = conta_pagine(percorso)
+            except Exception as errore:
+                errori.append(f"{Path(percorso).name}: {errore}")
+                continue
+            percorso = Path(percorso)
+            self.voci.append({"nome": percorso.name, "percorso": percorso, "documento": None,
+                              "pagine": pagine, "cartella": str(percorso.parent)})
+        if errori:
+            messagebox.showwarning("Alcuni file non sono stati aggiunti", "\n".join(errori), parent=self.finestra)
+        self._ridisegna()
+
+    def _sposta(self, verso: int) -> None:
+        selezionati = self._selezionati()
+        if not selezionati:
+            return
+        ordine = selezionati if verso < 0 else list(reversed(selezionati))
+        for indice in ordine:
+            nuovo = indice + verso
+            if 0 <= nuovo < len(self.voci):
+                self.voci[indice], self.voci[nuovo] = self.voci[nuovo], self.voci[indice]
+        self._ridisegna([indice + verso for indice in selezionati])
+
+    def _rimuovi(self) -> None:
+        for indice in reversed(self._selezionati()):
+            del self.voci[indice]
+        self._ridisegna()
+
+    def _unisci(self) -> None:
+        if len(self.voci) < 2:
+            return
+        if self.editor.modificato and not any(v["documento"] is not None for v in self.voci):
+            if not messagebox.askyesno("Modifiche non salvate",
+                                       "Il PDF aperto ha modifiche non salvate e non è tra quelli da unire.\n"
+                                       "Vuoi chiuderlo e perdere le modifiche?", parent=self.finestra):
+                return
+        try:
+            self.finestra.configure(cursor="watch")
+            self.finestra.update_idletasks()
+            unito = unisci_pdf([voce["documento"] or voce["percorso"] for voce in self.voci])
+        except Exception as errore:
+            self.finestra.configure(cursor="")
+            messagebox.showerror("Unione non riuscita", str(errore), parent=self.finestra)
+            return
+        cartella = Path(self.voci[0]["cartella"])
+        pagine, file = unito.page_count, len(self.voci)
+        self.finestra.grab_release()
+        self.finestra.destroy()
+        self.editor._apri_unione(unito, cartella, pagine, file)
+
+
 class EditorPdf:
     def __init__(self, finestra: tk.Tk) -> None:
         self.finestra = finestra
@@ -136,6 +758,12 @@ class EditorPdf:
         self._cronologia_salvata = 0
         # Ultima posizione del mouse sulla pagina (indice, x, y) per Ctrl+V.
         self.ultima_posizione: tuple[int, float, float] | None = None
+        # Firma grafica in attesa di essere posizionata sulla pagina.
+        self.firma_in_corso: dict | None = None
+        # Vero se il PDF contiene firme digitali (modificarlo le invalida).
+        self.firmato = False
+        # Vero per un documento creato qui (es. unione di PDF) e non ancora salvato.
+        self.documento_nuovo = False
         # Copia su cui salva Ctrl+S dopo il primo «Salva copia…».
         self.percorso_salvataggio: Path | None = None
         self.modalita = "modifica"
@@ -202,7 +830,7 @@ class EditorPdf:
         spessore = 1.45 * self.scala_ui
         self.icone: dict[str, ImageTk.PhotoImage] = {}
         for nome in ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro",
-                     "copia_stile", "annulla", "ripeti"):
+                     "copia_stile", "annulla", "ripeti", "unisci", "su", "giu", "rimuovi", "elimina", "firma"):
             self.icone[nome] = ImageTk.PhotoImage(crea_icona(nome, lato, COLORE_TESTO, spessore))
         self.icone["salva_bianca"] = ImageTk.PhotoImage(crea_icona("salva", lato, "#ffffff", spessore))
         for nome in ("modifica", "aggiungi"):
@@ -255,6 +883,8 @@ class EditorPdf:
         menu.add_command(label="Salva", accelerator="Ctrl+S", command=self._scorciatoia_salva)
         menu.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
         menu.add_command(label="Stampa…", accelerator="Ctrl+P", command=self._stampa)
+        menu.add_command(label="Unisci PDF…", accelerator="Ctrl+U", command=self._unisci_pdf)
+        menu.add_command(label="Firma il documento…", command=self._apri_firma)
         menu.add_separator()
         menu.add_command(label="Annulla", accelerator="Ctrl+Z", command=self._annulla)
         menu.add_command(label="Ripeti", accelerator="Ctrl+Y", command=self._ripeti)
@@ -300,8 +930,10 @@ class EditorPdf:
             return widget
 
         pulsante(" Apri", "apri", self._apri_pdf, "Apri un PDF (Ctrl+O)")
-        pulsante(" Salva", "salva", self._scorciatoia_salva, "Salva le modifiche (Ctrl+S)")
         pulsante(" Stampa", "stampa", self._stampa, "Stampa (Ctrl+P)")
+        pulsante(" Unisci", "unisci", self._unisci_pdf, "Unisci due o più PDF in uno (Ctrl+U)")
+        pulsante(" Firma", "firma", self._apri_firma, "Firma il documento: firma grafica e, se vuoi,\n"
+                                                       "firma digitale con certificato .p12/.pfx")
         separatore()
         self.pulsante_annulla = pulsante("", "annulla", self._annulla, "Annulla (Ctrl+Z)")
         self.pulsante_ripeti = pulsante("", "ripeti", self._ripeti, "Ripeti (Ctrl+Y)")
@@ -328,10 +960,11 @@ class EditorPdf:
         menu_altro = self._crea_menu_altro(barra)
         menu_altro.pack(side="right", padx=(6, 0))
         Suggerimento(menu_altro, "Altri comandi")
-        salva_copia = ttk.Button(barra, text=" Salva copia…", image=self.icone["salva_bianca"], compound="left",
-                                 style="Accent.TButton", command=self._salva_copia)
-        salva_copia.pack(side="right")
-        Suggerimento(salva_copia, "Salva una copia con nome (Ctrl+Maiusc+S)")
+        salva = ttk.Button(barra, text=" Salva", image=self.icone["salva_bianca"], compound="left",
+                           style="Accent.TButton", command=self._scorciatoia_salva)
+        salva.pack(side="right")
+        Suggerimento(salva, "Salva il PDF modificato (Ctrl+S).\nLa prima volta chiede dove salvare la copia.\n"
+                            "«Salva copia con nome…» è nel menu ⋯ (Ctrl+Maiusc+S).")
         tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
 
     def _crea_scheda_testo(self) -> None:
@@ -414,8 +1047,11 @@ class EditorPdf:
         ttk.Label(barra_stato, textvariable=self.stato, style="Stato.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
         tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x", side="bottom")
 
-        area = ttk.Frame(self.finestra)
-        area.pack(fill="both", expand=True)
+        corpo = ttk.Frame(self.finestra)
+        corpo.pack(fill="both", expand=True)
+        self.pannello_pagine = PannelloPagine(self, corpo)
+        area = ttk.Frame(corpo)
+        area.pack(side="left", fill="both", expand=True)
         area.rowconfigure(0, weight=1)
         area.columnconfigure(0, weight=1)
 
@@ -453,6 +1089,8 @@ class EditorPdf:
         for sequenza in ("<Control-o>", "<Control-O>"):
             self.finestra.bind(sequenza, lambda _evento: self._apri_pdf())
         self.finestra.bind("<Control-Shift-S>", lambda _evento: self._salva_copia())
+        for sequenza in ("<Control-u>", "<Control-U>"):
+            self.finestra.bind(sequenza, lambda _evento: self._unisci_pdf())
         for sequenza in ("<Control-p>", "<Control-P>"):
             self.finestra.bind(sequenza, self._stampa)
         self.finestra.bind("<Control-0>", lambda _evento: self._zoom_adatta())
@@ -466,7 +1104,7 @@ class EditorPdf:
             self.finestra.bind(sequenza, self._incolla)
         for sequenza in ("<Delete>", "<BackSpace>"):
             self.finestra.bind(sequenza, self._elimina_selezione)
-        self.finestra.bind("<Escape>", lambda _evento: self._annulla_selezione())
+        self.finestra.bind("<Escape>", lambda _evento: (self._annulla_selezione(), self._annulla_firma()))
         for sequenza in ("<Control-e>", "<Control-E>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
         for sequenza in ("<Control-t>", "<Control-T>"):
@@ -516,9 +1154,13 @@ class EditorPdf:
             return
 
         self._carica_documento(nuovo_documento, Path(percorso))
-        self.stato.set(
-            f"Aperto {self.percorso_originale.name}. Clicca su una parola per modificarla."
-        )
+        if self.firmato:
+            self.stato.set(f"Aperto {self.percorso_originale.name}. Attenzione: contiene firme digitali, "
+                           "che non saranno più valide se lo modifichi.")
+        else:
+            self.stato.set(
+                f"Aperto {self.percorso_originale.name}. Clicca su una parola per modificarla."
+            )
 
     def _carica_documento(self, documento: pymupdf.Document, percorso: Path) -> None:
         self._chiudi_editor()
@@ -527,7 +1169,14 @@ class EditorPdf:
         self.documento = documento
         self.percorso_originale = percorso
         self.percorso_salvataggio = None
+        self.documento_nuovo = False
         self.modificato = False
+        self.finestra.title(f"Editor visuale PDF – {percorso.name}")
+        self._annulla_firma()
+        try:
+            self.firmato = documento.get_sigflags() > 0
+        except Exception:
+            self.firmato = False
         self.cronologia.clear()
         self.rifai.clear()
         self._cronologia_salvata = 0
@@ -626,6 +1275,7 @@ class EditorPdf:
                 tags=("pagina", f"pagina{indice}"),
             )
             y += altezza_px + SPAZIO_TRA_PAGINE
+        self.pannello_pagine.ricostruisci()
         self.larghezza_contenuto = round(larghezza_massima * self.scala_pagina) + 2 * MARGINE_LATERALE
         self.etichetta_zoom.configure(text=f"{round(self.zoom * 100)}%")
         self.altezza_contenuto = y - SPAZIO_TRA_PAGINE + MARGINE_SUPERIORE
@@ -699,6 +1349,7 @@ class EditorPdf:
     def _invalida_pagina(self, indice: int) -> None:
         self.parole.pop(indice, None)
         self.righe.pop(indice, None)
+        self.pannello_pagine.aggiorna_pagina(indice)
         self._annulla_selezione()
         if indice in self.immagini:
             self.canvas.delete(f"immagine{indice}")
@@ -711,6 +1362,7 @@ class EditorPdf:
             if y <= y_centro:
                 corrente = indice
         self.etichetta_pagina.configure(text=f"Pagina {corrente + 1} di {len(self.disposizione)}")
+        self.pannello_pagine.segna_corrente(corrente)
 
     # ------------------------------------------------------------------ coordinate e testo
 
@@ -910,6 +1562,9 @@ class EditorPdf:
         self._mostra_info_font(None)
 
     def _movimento_mouse(self, evento) -> None:
+        if self.firma_in_corso is not None:
+            self._anteprima_firma(evento)
+            return
         posizione = self._posizione_pagina(evento)
         self.ultima_posizione = posizione
         self.canvas.delete("evidenzia")
@@ -964,9 +1619,16 @@ class EditorPdf:
     # ------------------------------------------------------------------ selezione trascinando
 
     def _premi_canvas(self, evento) -> None:
+        if self.firma_in_corso is not None:
+            self._trascina = {"x": evento.x, "y": evento.y, "attivo": False, "firma": True}
+            return
         self._trascina = {"x": evento.x, "y": evento.y, "attivo": False}
 
     def _trascina_canvas(self, evento) -> None:
+        if self.firma_in_corso is not None and self._trascina is not None:
+            self._trascina["attivo"] = True
+            self._anteprima_firma(evento, inizio=self._trascina)
+            return
         if self._trascina is None or self.modalita != "modifica" or self.editor is not None:
             return
         inizio = self._trascina
@@ -982,6 +1644,10 @@ class EditorPdf:
 
     def _rilascia_canvas(self, evento) -> None:
         inizio, self._trascina = self._trascina, None
+        if self.firma_in_corso is not None:
+            if inizio is not None:
+                self._posiziona_firma(evento, inizio if inizio["attivo"] else None)
+            return
         self.canvas.delete("rettangolo_selezione")
         if inizio is None or not inizio["attivo"]:
             self._annulla_selezione()
@@ -1242,9 +1908,16 @@ class EditorPdf:
         self.modificato = True
         self._aggiorna_annulla()
         if pagina is None:
-            self._invalida_tutte()
+            self._ridisponi_mantenendo_vista()
         else:
             self._invalida_pagina(pagina)
+
+    def _ridisponi_mantenendo_vista(self) -> None:
+        """Ridispone le pagine (numero o ordine cambiato) senza perdere la posizione di lettura."""
+        frazione = self.canvas.yview()[0]
+        self._disponi_pagine()
+        self.canvas.update_idletasks()
+        self.canvas.yview_moveto(frazione)
 
     def _invalida_tutte(self) -> None:
         for indice in list(self.immagini):
@@ -1253,6 +1926,7 @@ class EditorPdf:
         self.parole.clear()
         self.righe.clear()
         self.ultimo_testo = None
+        self.pannello_pagine.ricostruisci()
         self._pianifica_render()
 
     def _aggiorna_annulla(self) -> None:
@@ -1269,7 +1943,7 @@ class EditorPdf:
         self.documento = pymupdf.open(stream=dati, filetype="pdf")
         self.modificato = len(self.cronologia) != self._cronologia_salvata
         self._aggiorna_annulla()
-        self._invalida_tutte()
+        self._ridisponi_mantenendo_vista()
         return True
 
     @staticmethod
@@ -1368,12 +2042,24 @@ class EditorPdf:
         return "break"
 
     def _scrivi_pdf(self, destinazione: Path, conferma: bool = True) -> bool:
+        if self.firmato:
+            if not self.modificato and self.percorso_salvataggio == destinazione:
+                self.stato.set("Il documento firmato è già salvato: non c'è niente da aggiornare.")
+                return True
+            if not messagebox.askyesno(
+                "Documento firmato",
+                "Questo PDF contiene una firma digitale.\n\nSalvandolo di nuovo (soprattutto se l'hai modificato) "
+                "la firma non sarà più valida. Vuoi continuare?",
+                icon="warning", parent=self.finestra,
+            ):
+                return False
         try:
             self.documento.save(str(destinazione), garbage=4, deflate=True)
         except Exception as errore:
             messagebox.showerror("Salvataggio non riuscito", str(errore))
             return False
         self.modificato = False
+        self.documento_nuovo = False
         self._cronologia_salvata = len(self.cronologia)
         self.percorso_salvataggio = destinazione
         self.stato.set(f"Copia salvata: {destinazione}   (Ctrl+S per aggiornarla)")
@@ -1388,7 +2074,10 @@ class EditorPdf:
         if self.documento is None or self.percorso_originale is None:
             messagebox.showinfo("Nessun PDF", "Apri prima un PDF.")
             return
-        nome = f"{self.percorso_originale.stem}_modificato.pdf"
+        if self.documento_nuovo:
+            nome = self.percorso_originale.name
+        else:
+            nome = f"{self.percorso_originale.stem}_modificato.pdf"
         percorso = filedialog.asksaveasfilename(
             title="Salva una copia del PDF",
             initialdir=str(self.percorso_originale.parent),
@@ -1399,7 +2088,7 @@ class EditorPdf:
         if not percorso:
             return
         destinazione = Path(percorso).resolve()
-        if destinazione == self.percorso_originale.resolve():
+        if not self.documento_nuovo and destinazione == self.percorso_originale.resolve():
             messagebox.showerror("Percorso non valido", "Scegli un nome diverso dall'originale.")
             return
         if destinazione.exists() and not messagebox.askyesno(
@@ -1407,6 +2096,210 @@ class EditorPdf:
         ):
             return
         self._scrivi_pdf(destinazione)
+
+    def sposta_pagina(self, da: int, a: int) -> None:
+        if self.documento is None or da == a:
+            return
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        self._annulla_selezione()
+        try:
+            nuovo = sposta_pagina(self.documento, da, a)
+        except Exception as errore:
+            messagebox.showerror("Spostamento non riuscito", str(errore), parent=self.finestra)
+            return
+        self._sostituisci_documento(nuovo, None)
+        self.pannello_pagine.seleziona(a, scorri=False)
+        self.vai_a_pagina(a)
+        self.stato.set(f"Pagina {da + 1} spostata in posizione {a + 1}. Ctrl+Z per annullare.")
+
+    def elimina_pagina(self, indice: int) -> None:
+        if self.documento is None:
+            return
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        try:
+            nuovo = elimina_pagina(self.documento, indice)
+        except Exception as errore:
+            messagebox.showerror("Eliminazione non riuscita", str(errore), parent=self.finestra)
+            return
+        self._annulla_selezione()
+        self._sostituisci_documento(nuovo, None)
+        self.pannello_pagine.seleziona(min(indice, self.documento.page_count - 1), scorri=False)
+        self.stato.set(f"Pagina {indice + 1} eliminata. Ctrl+Z per annullare.")
+
+    def vai_a_pagina(self, indice: int) -> None:
+        if not self.disposizione or not (0 <= indice < len(self.disposizione)):
+            return
+        y = self.disposizione[indice][1] - MARGINE_SUPERIORE / 2
+        self.canvas.yview_moveto(max(0.0, y / max(1, self.altezza_contenuto)))
+
+    # ------------------------------------------------------------------ firma
+
+    LARGHEZZA_FIRMA_PT = 150
+
+    def _apri_firma(self) -> None:
+        if self.documento is None:
+            messagebox.showinfo("Nessun PDF", "Apri prima il PDF da firmare.")
+            return
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        FinestraFirma(self)
+
+    def inizia_firma(self, immagine, firmatario=None, motivo: str = "", luogo: str = "") -> None:
+        """Dopo la finestra Firma: la firma segue il mouse finché non la si posiziona."""
+        self._annulla_selezione()
+        self.firma_in_corso = {
+            "immagine": immagine,
+            "png": firma.png(immagine),
+            "rapporto": immagine.height / max(1, immagine.width),
+            "firmatario": firmatario,
+            "motivo": motivo,
+            "luogo": luogo,
+            "foto": None,
+            "foto_scala": None,
+        }
+        self.canvas.configure(cursor="crosshair")
+        self.stato.set("Clicca sulla pagina dove mettere la firma, oppure trascina per sceglierne la dimensione. "
+                       "Esc per annullare.")
+
+    def _annulla_firma(self) -> None:
+        if self.firma_in_corso is not None:
+            self.firma_in_corso = None
+            self.canvas.delete("anteprima_firma")
+            self.canvas.configure(cursor="")
+            self.stato.set("Firma annullata.")
+
+    def _rettangolo_firma(self, evento, inizio=None) -> tuple[int, pymupdf.Rect] | None:
+        """Rettangolo (in punti PDF) della firma: centrato sul mouse, o quello trascinato."""
+        dati = self.firma_in_corso
+        if inizio is None:
+            posizione = self._posizione_pagina(evento)
+            if posizione is None:
+                return None
+            indice, x, y = posizione
+            larghezza = self.LARGHEZZA_FIRMA_PT
+            altezza = larghezza * dati["rapporto"]
+            return indice, pymupdf.Rect(x - larghezza / 2, y - altezza / 2, x + larghezza / 2, y + altezza / 2)
+        class _Punto:
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+        a = self._posizione_pagina(_Punto(inizio["x"], inizio["y"]))
+        if a is None:
+            return None
+        indice = a[0]
+        x_pagina, y_pagina, _, _ = self.disposizione[indice]
+        bx = (self.canvas.canvasx(evento.x) - x_pagina) / self.scala_pagina
+        larghezza = max(30.0, abs(bx - a[1]))
+        altezza = larghezza * dati["rapporto"]
+        x0 = a[1] if bx >= a[1] else a[1] - larghezza
+        by = (self.canvas.canvasy(evento.y) - y_pagina) / self.scala_pagina
+        y0 = a[2] if by >= a[2] else a[2] - altezza
+        return indice, pymupdf.Rect(x0, y0, x0 + larghezza, y0 + altezza)
+
+    def _anteprima_firma(self, evento, inizio=None) -> None:
+        self.canvas.delete("anteprima_firma")
+        risultato = self._rettangolo_firma(evento, inizio)
+        if risultato is None:
+            return
+        indice, rect = risultato
+        x0, y0, x1, y1 = self._rettangolo_canvas(indice, rect)
+        larghezza = max(1, round(x1 - x0))
+        dati = self.firma_in_corso
+        if dati["foto"] is None or dati["foto_scala"] != larghezza:
+            anteprima = dati["immagine"].resize((larghezza, max(1, round(larghezza * dati["rapporto"]))),
+                                                Image.LANCZOS)
+            dati["foto"] = ImageTk.PhotoImage(anteprima)
+            dati["foto_scala"] = larghezza
+        self.canvas.create_image(x0, y0, image=dati["foto"], anchor="nw", tags="anteprima_firma")
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=COLORE_SELEZIONE, dash=(4, 2), tags="anteprima_firma")
+
+    def _posiziona_firma(self, evento, inizio=None) -> None:
+        risultato = self._rettangolo_firma(evento, inizio)
+        if risultato is None:
+            self.stato.set("Clicca dentro una pagina per mettere la firma (Esc per annullare).")
+            return
+        indice, rect = risultato
+        dati = self.firma_in_corso
+        self.firma_in_corso = None
+        self.canvas.delete("anteprima_firma")
+        self.canvas.configure(cursor="")
+        try:
+            copia = pymupdf.open(stream=self.documento.tobytes(), filetype="pdf")
+            copia[indice].insert_image(rect, stream=dati["png"], keep_proportion=True, overlay=True)
+        except Exception as errore:
+            messagebox.showerror("Firma non inserita", str(errore), parent=self.finestra)
+            return
+        self._sostituisci_documento(copia, indice)
+        if dati["firmatario"] is None:
+            self.stato.set("Firma inserita. Puoi spostarla annullando con Ctrl+Z e riposizionandola; Ctrl+S per salvare.")
+            return
+        self._salva_firmato(dati)
+
+    def _salva_firmato(self, dati: dict) -> None:
+        """Firma digitalmente il PDF (ultimo passo) e lo salva subito su file."""
+        base = self.percorso_originale
+        nome = f"{base.stem}_firmato.pdf" if not self.documento_nuovo else f"{base.stem}_firmato.pdf"
+        percorso = filedialog.asksaveasfilename(
+            title="Salva il PDF firmato digitalmente",
+            initialdir=str(base.parent),
+            initialfile=nome,
+            defaultextension=".pdf",
+            filetypes=[("File PDF", "*.pdf")],
+            parent=self.finestra,
+        )
+        if not percorso:
+            self.stato.set("Firma digitale non applicata (salvataggio annullato). La firma grafica resta sulla pagina.")
+            return
+        destinazione = Path(percorso).resolve()
+        if not self.documento_nuovo and destinazione == base.resolve():
+            messagebox.showerror("Percorso non valido", "Scegli un nome diverso dall'originale.", parent=self.finestra)
+            return
+        try:
+            self.finestra.configure(cursor="watch")
+            self.finestra.update_idletasks()
+            dati_pdf = self.documento.tobytes(garbage=3, deflate=True)
+            firmati = firma.firma_con_certificato(dati_pdf, dati["firmatario"], dati["motivo"], dati["luogo"])
+            destinazione.write_bytes(firmati)
+        except Exception as errore:
+            messagebox.showerror("Firma digitale non riuscita", str(errore), parent=self.finestra)
+            return
+        finally:
+            self.finestra.configure(cursor="")
+        # Il documento aperto diventa quello firmato (stesso contenuto, con la firma digitale).
+        self.documento.close()
+        self.documento = pymupdf.open(stream=firmati, filetype="pdf")
+        self._invalida_tutte()
+        self.firmato = True
+        self.modificato = False
+        self.documento_nuovo = False
+        self._cronologia_salvata = len(self.cronologia)
+        self.percorso_salvataggio = destinazione
+        titolare = firma.nome_titolare(dati["firmatario"])
+        self.stato.set(f"PDF firmato digitalmente ({titolare}) e salvato in {destinazione.name}.")
+        messagebox.showinfo(
+            "PDF firmato",
+            f"Il PDF è stato firmato digitalmente e salvato in:\n{destinazione}\n\nFirmatario: {titolare}\n\n"
+            "Non modificare più questo file: qualsiasi modifica renderebbe la firma non valida.",
+            parent=self.finestra,
+        )
+
+    def _unisci_pdf(self) -> None:
+        """Apre la finestra per unire più PDF; il risultato si apre nell'editor."""
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        FinestraUnisci(self)
+
+    def _apri_unione(self, documento: pymupdf.Document, cartella: Path, pagine: int, file: int) -> None:
+        self._carica_documento(documento, cartella / "PDF_unito.pdf")
+        self.documento_nuovo = True
+        self.modificato = True
+        self.finestra.title("Editor visuale PDF – PDF unito (non salvato)")
+        self.stato.set(f"Uniti {file} PDF ({pagine} pagine). Puoi modificarlo; Ctrl+S per salvarlo.")
 
     def _stampa(self, _evento=None) -> str:
         """Stampa il documento così com'è in memoria, modifiche comprese."""
@@ -1495,6 +2388,15 @@ def _imposta_icona(finestra: tk.Tk) -> None:
 
 
 def main() -> None:
+    if "--autotest-firma" in sys.argv:
+        # Controllo usato dalla build: firma un PDF di prova senza aprire finestre.
+        try:
+            esito = firma.autotest()
+        except Exception as errore:  # pragma: no cover - diagnostica della build
+            print("Autotest firma non riuscito:", repr(errore))
+            raise SystemExit(1)
+        print("Autotest firma:", "OK" if esito else "FALLITO")
+        raise SystemExit(0 if esito else 1)
     if sys.platform.startswith("win"):
         try:
             # Su Windows l'icona nella barra delle applicazioni è quella dell'app, non di Python.

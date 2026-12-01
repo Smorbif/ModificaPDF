@@ -34,6 +34,13 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "Avvio riuscito; dimensione: $((Get-Item dist\EditorPDF.exe).Length / 1MB) MB"
 
+      - name: Controlla la firma digitale dentro l'exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\EditorPDF.exe -ArgumentList '--autotest-firma' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Autotest firma non riuscito (codice $($p.ExitCode))" }
+          Write-Host "Autotest firma riuscito"
+
       - uses: actions/upload-artifact@v4
         with:
           name: EditorPDF-windows

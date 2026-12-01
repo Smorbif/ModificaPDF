@@ -747,3 +747,59 @@ def elimina_caratteri(
     except Exception:
         copia.close()
         raise
+
+
+# ---------------------------------------------------------------------------- unione di più PDF
+
+
+def conta_pagine(percorso) -> int:
+    """Numero di pagine di un PDF su disco (errore chiaro se non è un PDF valido o è protetto)."""
+    with pymupdf.open(percorso) as doc:
+        if doc.needs_pass and not doc.authenticate(""):
+            raise ValueError("è protetto da password")
+        if not doc.is_pdf:
+            raise ValueError("non è un file PDF")
+        return doc.page_count
+
+
+def unisci_pdf(sorgenti: list) -> pymupdf.Document:
+    """Unisce in ordine più PDF (documenti aperti o percorsi) in un nuovo documento."""
+    if len(sorgenti) < 2:
+        raise ValueError("Servono almeno due PDF da unire.")
+    risultato = pymupdf.open()
+    try:
+        for sorgente in sorgenti:
+            if isinstance(sorgente, pymupdf.Document):
+                risultato.insert_pdf(sorgente)
+                continue
+            with pymupdf.open(sorgente) as doc:
+                if doc.needs_pass and not doc.authenticate(""):
+                    raise ValueError(f"«{sorgente}» è protetto da password.")
+                risultato.insert_pdf(doc)
+        # Ricarica da byte: documento compatto e indipendente dai file di partenza.
+        return pymupdf.open(stream=risultato.tobytes(garbage=3, deflate=True), filetype="pdf")
+    finally:
+        risultato.close()
+
+
+# ---------------------------------------------------------------------------- ordine delle pagine
+
+
+def sposta_pagina(doc: pymupdf.Document, da: int, a: int) -> pymupdf.Document:
+    """Restituisce una copia del documento con la pagina `da` spostata alla posizione `a`."""
+    totale = doc.page_count
+    if not (0 <= da < totale and 0 <= a < totale):
+        raise ValueError("Posizione di pagina non valida.")
+    ordine = list(range(totale))
+    ordine.insert(a, ordine.pop(da))
+    copia = _copia_documento(doc)
+    copia.select(ordine)
+    return pymupdf.open(stream=copia.tobytes(garbage=3, deflate=True), filetype="pdf")
+
+
+def elimina_pagina(doc: pymupdf.Document, indice: int) -> pymupdf.Document:
+    if doc.page_count <= 1:
+        raise ValueError("Il PDF deve avere almeno una pagina.")
+    copia = _copia_documento(doc)
+    copia.delete_page(indice)
+    return pymupdf.open(stream=copia.tobytes(garbage=3, deflate=True), filetype="pdf")
