@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import hashlib
 import math
 import re
@@ -85,20 +86,41 @@ def _font_fallback(span: dict) -> str:
     return nomi[(famiglia, grassetto, corsivo)]
 
 
-def _font_risorsa(doc: pymupdf.Document, pagina: pymupdf.Page, span: dict) -> tuple[str, bytes | None]:
+def _font_risorsa(
+    doc: pymupdf.Document, pagina: pymupdf.Page, span: dict, testo: str = ""
+) -> tuple[str, bytes | None]:
+    """Trova il font incorporato usato da uno span.
+
+    Più font possono avere lo stesso nome (es. l'originale ridotto alle sole lettere usate e
+    una copia completa aggiunta da una modifica): si preferisce quello che contiene davvero
+    tutte le lettere di `testo`.
+    """
     nome_estratto = _normalizza_font(span.get("font", ""))
+    candidati: list[tuple[str, bytes | None]] = []
+    visti: set[int] = set()
     for font in pagina.get_fonts(full=True):
         xref, _, _, nome_base, nome_risorsa = font[:5]
-        if not nome_estratto or _normalizza_font(nome_base) != nome_estratto:
+        if not nome_estratto or _normalizza_font(nome_base) != nome_estratto or xref in visti:
             continue
+        visti.add(xref)
         fontbuffer = None
         if xref:
             try:
                 _, _, _, fontbuffer = doc.extract_font(xref)
             except Exception:
                 fontbuffer = None
-        return f"/{nome_risorsa}", fontbuffer or None
-    return _font_fallback(span), None
+        candidati.append((f"/{nome_risorsa}", fontbuffer or None))
+    if not candidati:
+        return _font_fallback(span), None
+    if testo.strip() and len(candidati) > 1:
+        for candidato in candidati:
+            if candidato[1]:
+                try:
+                    if _font_ha_glifi(_font_da_buffer(candidato[1]), testo):
+                        return candidato
+                except Exception:
+                    continue
+    return candidati[0]
 
 
 _CACHE_GLIFI: dict[tuple[int, int], bool] = {}
@@ -198,7 +220,7 @@ def parole_testo(doc: pymupdf.Document, indice_pagina: int) -> list[TestoPdf]:
     dati_testo = pagina.get_text("rawdict", flags=flags)
 
     selezioni: list[TestoPdf] = []
-    font_cache: dict[str, tuple[str, bytes | None]] = {}
+    font_cache: dict[tuple[str, str], tuple[str, bytes | None]] = {}
     misura_cache: dict[tuple[str, str], pymupdf.Font] = {}
     for blocco in dati_testo.get("blocks", []):
         if blocco.get("type", 0) != 0:
@@ -222,9 +244,10 @@ def parole_testo(doc: pymupdf.Document, indice_pagina: int) -> list[TestoPdf]:
                 direzione = riga.get("dir", span_stile.get("dir", (1.0, 0.0)))
                 rotazione = int(round((-math.degrees(math.atan2(direzione[1], direzione[0]))) % 360))
                 nome_font = span_stile.get("font", "")
-                if nome_font not in font_cache:
-                    font_cache[nome_font] = _font_risorsa(doc, pagina, span_stile)
-                fontname, fontbuffer = font_cache[nome_font]
+                testo_span = "".join(c.get("c", "") for c in span_stile.get("chars", []))
+                if (nome_font, testo_span) not in font_cache:
+                    font_cache[(nome_font, testo_span)] = _font_risorsa(doc, pagina, span_stile, testo_span)
+                fontname, fontbuffer = font_cache[(nome_font, testo_span)]
                 fallback = _font_fallback(span_stile)
                 origine = caratteri[0][0].get("origin", span_stile.get("origin", (rettangolo.x0, rettangolo.y1)))
                 dimensione = float(span_stile.get("size", 10.0)) or 10.0
@@ -423,6 +446,304 @@ def aggiungi_testo(
                 overlay=True,
             )
         return copia, usato_standard
+    except Exception:
+        copia.close()
+        raise
+
+
+# ---------------------------------------------------------------------------- modifica di righe intere
+
+
+@dataclass(frozen=True)
+class StileCarattere:
+    """Stile di un tratto di riga: font (incorporato o standard), dimensione e colore."""
+
+    fontbuffer: bytes | None
+    font_fallback: str
+    dimensione: float
+    colore: tuple[float, float, float]
+    nome_font: str
+
+
+@dataclass(frozen=True)
+class CarattereRiga:
+    c: str
+    x: float  # origine (baseline) del carattere
+    y: float
+    avanzamento: float  # distanza dal carattere successivo nel PDF originale
+    stile: int  # indice in RigaPdf.stili
+    bbox: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class RigaPdf:
+    """Una riga di testo orizzontale, con posizione e stile di ogni carattere."""
+
+    rect: pymupdf.Rect
+    testo: str
+    caratteri: tuple[CarattereRiga, ...]
+    stili: tuple[StileCarattere, ...]
+    limite_destro: float
+
+    def indice_vicino(self, x: float) -> int:
+        """Posizione del cursore (0…len) più vicina alla coordinata x."""
+        for indice, carattere in enumerate(self.caratteri):
+            if x < (carattere.bbox[0] + carattere.bbox[2]) / 2:
+                return indice
+        return len(self.caratteri)
+
+
+_CACHE_FONT_STANDARD: dict[str, pymupdf.Font] = {}
+
+
+def _font_standard(nome: str) -> pymupdf.Font:
+    if nome not in _CACHE_FONT_STANDARD:
+        _CACHE_FONT_STANDARD[nome] = pymupdf.Font(fontname=nome)
+    return _CACHE_FONT_STANDARD[nome]
+
+
+def _font_stile(stile: StileCarattere) -> pymupdf.Font | None:
+    if not stile.fontbuffer:
+        return None
+    try:
+        return _font_da_buffer(stile.fontbuffer)
+    except Exception:
+        return None
+
+
+def righe_testo(doc: pymupdf.Document, indice_pagina: int) -> list[RigaPdf]:
+    """Estrae le righe di testo orizzontali della pagina, carattere per carattere."""
+    pagina = doc[indice_pagina]
+    flags = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    dati = pagina.get_text("rawdict", flags=flags)
+    limite_destro = pagina.rect.x1 - 12
+    font_cache: dict[tuple[str, str], tuple[str, bytes | None]] = {}
+    righe: list[RigaPdf] = []
+    for blocco in dati.get("blocks", []):
+        if blocco.get("type", 0) != 0:
+            continue
+        for riga in blocco.get("lines", []):
+            direzione = riga.get("dir", (1.0, 0.0))
+            if abs(direzione[1]) > 0.01 or direzione[0] <= 0:
+                continue  # solo testo orizzontale
+            stili: list[StileCarattere] = []
+            indici_stile: dict[tuple, int] = {}
+            grezzi: list[tuple[dict, int, dict]] = []
+            for span in riga.get("spans", []):
+                nome = span.get("font", "")
+                testo_span = "".join(c.get("c", "") for c in span.get("chars", []))
+                chiave_font = (nome, testo_span)
+                if chiave_font not in font_cache:
+                    font_cache[chiave_font] = _font_risorsa(doc, pagina, span, testo_span)
+                _, fontbuffer = font_cache[chiave_font]
+                chiave = (nome, round(float(span.get("size", 10.0)), 2), int(span.get("color", 0)), fontbuffer)
+                if chiave not in indici_stile:
+                    indici_stile[chiave] = len(stili)
+                    stili.append(StileCarattere(
+                        fontbuffer=fontbuffer,
+                        font_fallback=_font_fallback(span),
+                        dimensione=float(span.get("size", 10.0)) or 10.0,
+                        colore=_colore_rgb(int(span.get("color", 0))),
+                        nome_font=re.sub(r"^[A-Z]{6}\+", "", nome),
+                    ))
+                for carattere in span.get("chars", []):
+                    grezzi.append((carattere, indici_stile[chiave], span))
+            if not grezzi or not "".join(c["c"] for c, _, _ in grezzi).strip():
+                continue
+
+            caratteri: list[CarattereRiga] = []
+            for posizione, (carattere, indice_stile, span) in enumerate(grezzi):
+                x, y = (float(v) for v in carattere.get("origin", carattere["bbox"][:2]))
+                bbox = tuple(float(v) for v in carattere["bbox"])
+                stile = stili[indice_stile]
+                if posizione + 1 < len(grezzi):
+                    avanzamento = float(grezzi[posizione + 1][0]["origin"][0]) - x
+                else:
+                    avanzamento = -1.0
+                if avanzamento <= 0:
+                    font = _font_stile(stile) or _font_standard(stile.font_fallback)
+                    try:
+                        avanzamento = font.text_length(carattere["c"], fontsize=stile.dimensione)
+                    except Exception:
+                        avanzamento = bbox[2] - bbox[0]
+                caratteri.append(CarattereRiga(carattere["c"], x, y, avanzamento, indice_stile, bbox))
+
+            rect = pymupdf.Rect()
+            for carattere in caratteri:
+                rect |= pymupdf.Rect(carattere.bbox)
+            dimensione = max(s.dimensione for s in stili)
+            if rect.height < dimensione * 0.5:
+                base = caratteri[0].y
+                rect = pymupdf.Rect(rect.x0, base - dimensione * 0.8, rect.x1, base + dimensione * 0.25)
+            righe.append(RigaPdf(
+                rect=rect,
+                testo="".join(c.c for c in caratteri),
+                caratteri=tuple(caratteri),
+                stili=tuple(stili),
+                limite_destro=max(limite_destro, rect.x1),
+            ))
+    return righe
+
+
+def _area_da_cancellare(rect: pymupdf.Rect) -> pymupdf.Rect:
+    """Restringe un poco l'area: i box di lettere e righe vicine spesso si toccano."""
+    margine_x = min(0.6, rect.width * 0.08)
+    margine_y = rect.height * 0.2
+    return pymupdf.Rect(rect.x0 + margine_x, rect.y0 + margine_y, rect.x1 - margine_x, rect.y1 - margine_y)
+
+
+def _componi_riga(
+    riga: RigaPdf, elementi: list[tuple[str, int, float | None, float]]
+) -> tuple[list[tuple[str, float, float, pymupdf.Font, float, tuple]], bool]:
+    """Calcola posizione e font di ogni carattere. elementi: (carattere, stile, avanzamento|None, y)."""
+    x = riga.caratteri[0].x if riga.caratteri else riga.rect.x0
+    piazzati = []
+    usato_standard = False
+    # Le lettere nuove sono raggruppate in parole: se al font del PDF manca anche una sola
+    # lettera, tutta la parola nuova usa il font standard (niente parole con font misti).
+    parola_standard: list[bool] = [False] * len(elementi)
+    inizio = 0
+    while inizio < len(elementi):
+        fine = inizio
+        while fine < len(elementi) and not elementi[fine][0].isspace():
+            fine += 1
+        nuove = [k for k in range(inizio, fine) if elementi[k][2] is None]
+        if nuove:
+            mancante = False
+            for k in nuove:
+                font = _font_stile(riga.stili[elementi[k][1]])
+                if font is None or not _font_ha_glifi(font, elementi[k][0]):
+                    mancante = True
+                    break
+            if mancante:
+                for k in nuove:
+                    parola_standard[k] = True
+        inizio = fine + 1
+    for posizione, (carattere, indice_stile, avanzamento, y) in enumerate(elementi):
+        stile = riga.stili[indice_stile]
+        font = _font_stile(stile)
+        if carattere.isspace() or font is None or parola_standard[posizione] \
+                or not _font_ha_glifi(font, carattere):
+            if parola_standard[posizione] and font is not None:
+                usato_standard = True
+            font = _font_standard(stile.font_fallback)
+        if avanzamento is None:
+            avanzamento = font.text_length(carattere, fontsize=stile.dimensione)
+        piazzati.append((carattere, x, y, font, stile.dimensione, stile.colore))
+        x += avanzamento
+    if x > riga.limite_destro + 0.5:
+        raise ValueError(
+            "Il testo nuovo è troppo lungo: supererebbe il margine destro della pagina. "
+            "Accorcialo oppure continua su un'altra riga con «Aggiungi testo»."
+        )
+    return piazzati, usato_standard
+
+
+def _scrivi_caratteri(pagina: pymupdf.Page, piazzati) -> None:
+    """Scrive i caratteri nell'ordine di lettura, un tratto per colore alla volta.
+
+    L'ordine conta: così il PDF continua a riconoscere la riga come una sola, e la si
+    può modificare di nuovo.
+    """
+    scrittore = None
+    colore_corrente = None
+    for carattere, x, y, font, dimensione, colore in piazzati:
+        if carattere.isspace():
+            continue  # lo spazio resta come distanza tra le lettere
+        if scrittore is None or colore != colore_corrente:
+            if scrittore is not None:
+                scrittore.write_text(pagina, overlay=True)
+            scrittore = pymupdf.TextWriter(pagina.rect, color=colore)
+            colore_corrente = colore
+        scrittore.append((x, y), carattere, font=font, fontsize=dimensione)
+    if scrittore is not None:
+        scrittore.write_text(pagina, overlay=True)
+
+
+def modifica_riga(
+    doc: pymupdf.Document, indice_pagina: int, riga: RigaPdf, testo_nuovo: str
+) -> tuple[pymupdf.Document, bool]:
+    """Riscrive una riga intera: il testo dopo le parti aggiunte scorre a destra.
+
+    Le lettere invariate mantengono font, colore e spaziatura originali; quelle nuove
+    prendono lo stile della lettera vicina.
+    """
+    if "\n" in testo_nuovo or "\r" in testo_nuovo:
+        raise ValueError("Il testo deve stare su una sola riga.")
+    originale = riga.caratteri
+    elementi: list[tuple[str, int, float | None, float]] = []
+    confronto = difflib.SequenceMatcher(None, riga.testo, testo_nuovo, autojunk=False)
+    for operazione, i1, i2, j1, j2 in confronto.get_opcodes():
+        if operazione == "equal":
+            for k in range(i1, i2):
+                c = originale[k]
+                elementi.append((c.c, c.stile, c.avanzamento, c.y))
+            continue
+        if operazione == "delete":
+            continue
+        # insert / replace: lo stile viene dalla lettera sostituita o da quella precedente.
+        riferimento = originale[min(i1, len(originale) - 1)] if operazione == "replace" or i1 == 0 \
+            else originale[i1 - 1]
+        for carattere in testo_nuovo[j1:j2]:
+            elementi.append((carattere, riferimento.stile, None, riferimento.y))
+
+    copia = _copia_documento(doc)
+    try:
+        pagina = copia[indice_pagina]
+        piazzati, usato_standard = _componi_riga(riga, elementi)
+        pagina.add_redact_annot(_area_da_cancellare(riga.rect), fill=(1, 1, 1), cross_out=False)
+        pagina.apply_redactions(images=0, graphics=0)
+        _scrivi_caratteri(pagina, piazzati)
+        return copia, usato_standard
+    except Exception:
+        copia.close()
+        raise
+
+
+def caratteri_in_area(riga: RigaPdf, area: pymupdf.Rect) -> set[int]:
+    """Indici dei caratteri della riga il cui centro cade nell'area selezionata."""
+    scelti = set()
+    for indice, c in enumerate(riga.caratteri):
+        centro = pymupdf.Point((c.bbox[0] + c.bbox[2]) / 2, (c.bbox[1] + c.bbox[3]) / 2)
+        if area.contains(centro):
+            scelti.add(indice)
+    return scelti
+
+
+def testo_selezionato(righe_e_indici: list[tuple[RigaPdf, set[int]]]) -> str:
+    return "\n".join(
+        "".join(c.c for i, c in enumerate(riga.caratteri) if i in indici).strip()
+        for riga, indici in righe_e_indici
+    )
+
+
+def elimina_caratteri(
+    doc: pymupdf.Document, indice_pagina: int, righe_e_indici: list[tuple[RigaPdf, set[int]]]
+) -> pymupdf.Document:
+    """Elimina i caratteri selezionati; il resto di ogni riga si ricompatta verso sinistra."""
+    copia = _copia_documento(doc)
+    try:
+        pagina = copia[indice_pagina]
+        da_scrivere = []
+        for riga, indici in righe_e_indici:
+            elementi = []
+            for indice, c in enumerate(riga.caratteri):
+                if indice in indici:
+                    continue
+                # Evita spazi doppi (o iniziali) dove è stata tolta una parola.
+                if c.c.isspace() and (not elementi or elementi[-1][0].isspace()):
+                    continue
+                elementi.append((c.c, c.stile, c.avanzamento, c.y))
+            while elementi and elementi[-1][0].isspace():
+                elementi.pop()
+            if elementi:
+                piazzati, _ = _componi_riga(riga, elementi)
+                da_scrivere.append(piazzati)
+            pagina.add_redact_annot(_area_da_cancellare(riga.rect), fill=(1, 1, 1), cross_out=False)
+        pagina.apply_redactions(images=0, graphics=0)
+        for piazzati in da_scrivere:
+            _scrivi_caratteri(pagina, piazzati)
+        return copia
     except Exception:
         copia.close()
         raise

@@ -37,6 +37,12 @@ except ModuleNotFoundError as errore:
 from icone import crea_icona
 from pdf_replacer import (
     FAMIGLIE_STANDARD,
+    RigaPdf,
+    caratteri_in_area,
+    elimina_caratteri,
+    modifica_riga,
+    righe_testo,
+    testo_selezionato,
     StileTesto,
     TestoPdf,
     aggiungi_testo,
@@ -141,6 +147,10 @@ class EditorPdf:
         self.altezza_contenuto = 0
         self.immagini: dict[int, ImageTk.PhotoImage] = {}
         self.parole: dict[int, list[TestoPdf]] = {}
+        self.righe: dict[int, list[RigaPdf]] = {}
+        # Selezione trascinando col mouse: {"pagina", "righe": [(RigaPdf, indici)]}.
+        self.selezione: dict | None = None
+        self._trascina: dict | None = None
         self.editor: dict | None = None
         self._editor_occupato = False
         # Ultimo testo del PDF sotto il mouse o selezionato (per «Copia stile»).
@@ -177,7 +187,7 @@ class EditorPdf:
         stile.configure("Barra.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO)
         stile.configure("Pagina.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO)
         stile.configure("Toolbutton", font=self.font_ui, padding=(8, 5))
-        stile.configure("Accent.TButton", font=self.font_ui_grassetto, padding=(14, 5))
+        stile.configure("Accent.TButton", font=self.font_ui_grassetto, padding=(10, 5))
         stile.configure("Scheda.TFrame", background=COLORE_INFO)
         stile.configure("Info.TFrame", background=COLORE_INFO)
         stile.configure("Info.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO_SECONDARIO)
@@ -419,7 +429,9 @@ class EditorPdf:
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.barra_verticale.grid(row=0, column=1, sticky="ns")
         barra_orizzontale.grid(row=1, column=0, sticky="ew")
-        self.canvas.bind("<Button-1>", self._clic_canvas)
+        self.canvas.bind("<ButtonPress-1>", self._premi_canvas)
+        self.canvas.bind("<B1-Motion>", self._trascina_canvas)
+        self.canvas.bind("<ButtonRelease-1>", self._rilascia_canvas)
         self.canvas.bind("<Motion>", self._movimento_mouse)
         self.canvas.bind("<MouseWheel>", self._scroll_mouse)
         self.canvas.bind("<Configure>", self._canvas_ridimensionato)
@@ -452,6 +464,9 @@ class EditorPdf:
             self.finestra.bind(sequenza, self._copia)
         for sequenza in ("<Control-v>", "<Control-V>"):
             self.finestra.bind(sequenza, self._incolla)
+        for sequenza in ("<Delete>", "<BackSpace>"):
+            self.finestra.bind(sequenza, self._elimina_selezione)
+        self.finestra.bind("<Escape>", lambda _evento: self._annulla_selezione())
         for sequenza in ("<Control-e>", "<Control-E>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
         for sequenza in ("<Control-t>", "<Control-T>"):
@@ -577,6 +592,7 @@ class EditorPdf:
         self.canvas.delete("all")
         self.immagini.clear()
         self.parole.clear()
+        self.righe.clear()
 
         dimensioni = [(pagina.rect.width, pagina.rect.height) for pagina in self.documento]
         larghezza_massima = max(larghezza for larghezza, _ in dimensioni)
@@ -682,6 +698,8 @@ class EditorPdf:
 
     def _invalida_pagina(self, indice: int) -> None:
         self.parole.pop(indice, None)
+        self.righe.pop(indice, None)
+        self._annulla_selezione()
         if indice in self.immagini:
             self.canvas.delete(f"immagine{indice}")
             del self.immagini[indice]
@@ -711,6 +729,23 @@ class EditorPdf:
         if indice not in self.parole:
             self.parole[indice] = parole_testo(self.documento, indice)
         return self.parole[indice]
+
+    def _righe_pagina(self, indice: int) -> list[RigaPdf]:
+        if indice not in self.righe:
+            self.righe[indice] = righe_testo(self.documento, indice)
+        return self.righe[indice]
+
+    def _riga_sotto(self, indice: int, x: float, y: float) -> RigaPdf | None:
+        tolleranza = TOLLERANZA_CLIC_PX / self.scala_pagina
+        migliore, distanza_migliore = None, tolleranza
+        for riga in reversed(self._righe_pagina(indice)):
+            rect = riga.rect
+            dx = max(rect.x0 - x, 0.0, x - rect.x1)
+            dy = max(rect.y0 - y, 0.0, y - rect.y1)
+            distanza = (dx * dx + dy * dy) ** 0.5
+            if distanza < distanza_migliore or (distanza == 0 and migliore is None):
+                migliore, distanza_migliore = riga, distanza
+        return migliore
 
     def _testo_sotto(self, indice: int, x: float, y: float) -> TestoPdf | None:
         punto = pymupdf.Point(x, y)
@@ -805,8 +840,8 @@ class EditorPdf:
         self.check_grassetto.state(stato)
         self.check_corsivo.state(stato)
 
-        if self.editor is None or self.editor["bersaglio"] is not None:
-            return
+        if self.editor is None or self.editor["punto"] is None:
+            return  # l'anteprima dello stile vale solo per la casella «Aggiungi testo»
         stile = self._stile_nuovo()
         dimensione = stile.dimensione * self.scala_pagina
         colore = _colore_hex(stile.colore)
@@ -893,12 +928,14 @@ class EditorPdf:
                     outline=COLORE_SELEZIONE, width=1, dash=(3, 2), tags="evidenzia",
                 )
             return
-        if testo is None:
+        riga = self._riga_sotto(*posizione)
+        rect = riga.rect if riga is not None else (testo.rect if testo is not None else None)
+        if rect is None:
             self.canvas.configure(cursor="")
             return
-        self.canvas.configure(cursor="hand2")
+        self.canvas.configure(cursor="xterm")
         self.canvas.create_rectangle(
-            *self._rettangolo_canvas(posizione[0], testo.rect),
+            *self._rettangolo_canvas(posizione[0], rect),
             outline=COLORE_SELEZIONE,
             width=2,
             tags="evidenzia",
@@ -917,8 +954,96 @@ class EditorPdf:
             self._apri_editor(indice, punto=(x, y))
             return
         testo = self._testo_sotto(indice, x, y)
-        if testo is not None:
+        riga = self._riga_sotto(indice, x, y)
+        if riga is not None:
+            self._apri_editor(indice, bersaglio=testo, riga=riga, x_clic=x)
+        elif testo is not None:
+            # Testo ruotato: si modifica parola per parola.
             self._apri_editor(indice, bersaglio=testo)
+
+    # ------------------------------------------------------------------ selezione trascinando
+
+    def _premi_canvas(self, evento) -> None:
+        self._trascina = {"x": evento.x, "y": evento.y, "attivo": False}
+
+    def _trascina_canvas(self, evento) -> None:
+        if self._trascina is None or self.modalita != "modifica" or self.editor is not None:
+            return
+        inizio = self._trascina
+        if not inizio["attivo"] and abs(evento.x - inizio["x"]) + abs(evento.y - inizio["y"]) < 6:
+            return
+        inizio["attivo"] = True
+        self.canvas.delete("evidenzia")
+        self.canvas.delete("rettangolo_selezione")
+        x0, y0 = self.canvas.canvasx(inizio["x"]), self.canvas.canvasy(inizio["y"])
+        x1, y1 = self.canvas.canvasx(evento.x), self.canvas.canvasy(evento.y)
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=COLORE_SELEZIONE, dash=(4, 2),
+                                     tags="rettangolo_selezione")
+
+    def _rilascia_canvas(self, evento) -> None:
+        inizio, self._trascina = self._trascina, None
+        self.canvas.delete("rettangolo_selezione")
+        if inizio is None or not inizio["attivo"]:
+            self._annulla_selezione()
+            self._clic_canvas(evento)
+            return
+        self._seleziona_area(inizio["x"], inizio["y"], evento.x, evento.y)
+
+    def _seleziona_area(self, sx0: float, sy0: float, sx1: float, sy1: float) -> None:
+        """Seleziona i caratteri dentro il rettangolo trascinato (sulla pagina dove è iniziato)."""
+        self._annulla_selezione()
+        class _Punto:  # coordinate schermo -> pagina
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+        inizio = self._posizione_pagina(_Punto(sx0, sy0)) or self._posizione_pagina(_Punto(sx1, sy1))
+        if inizio is None:
+            return
+        indice = inizio[0]
+        x_pagina, y_pagina, _, _ = self.disposizione[indice]
+        scala = self.scala_pagina
+        def pdf(sx, sy):
+            return ((self.canvas.canvasx(sx) - x_pagina) / scala, (self.canvas.canvasy(sy) - y_pagina) / scala)
+        (ax, ay), (bx, by) = pdf(sx0, sy0), pdf(sx1, sy1)
+        area = pymupdf.Rect(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+        scelte = []
+        for riga in self._righe_pagina(indice):
+            indici = caratteri_in_area(riga, area)
+            if indici and any(not riga.caratteri[i].c.isspace() for i in indici):
+                scelte.append((riga, indici))
+        if not scelte:
+            self.stato.set("Nessun testo nell'area selezionata.")
+            return
+        scelte.sort(key=lambda elemento: (round(elemento[0].rect.y0, 1), elemento[0].rect.x0))
+        self.selezione = {"pagina": indice, "righe": scelte}
+        for riga, indici in scelte:
+            rect = pymupdf.Rect()
+            for i in indici:
+                rect |= pymupdf.Rect(riga.caratteri[i].bbox)
+            self.canvas.create_rectangle(*self._rettangolo_canvas(indice, rect), fill="#9cc7ff",
+                                         stipple="gray50", outline=COLORE_SELEZIONE, tags="selezione")
+        self.canvas.focus_set()
+        testo = testo_selezionato(scelte)
+        anteprima = testo if len(testo) <= 40 else testo[:37] + "…"
+        self.stato.set(f"Selezionato «{anteprima}»: Canc per eliminarlo, Ctrl+C per copiarlo, Esc per annullare.")
+
+    def _annulla_selezione(self) -> None:
+        if self.selezione is not None:
+            self.selezione = None
+            self.canvas.delete("selezione")
+
+    def _elimina_selezione(self, _evento=None) -> str | None:
+        if self.selezione is None or self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
+            return None
+        selezione = self.selezione
+        try:
+            nuovo_documento = elimina_caratteri(self.documento, selezione["pagina"], selezione["righe"])
+        except Exception as errore:
+            messagebox.showerror("Eliminazione non riuscita", str(errore), parent=self.finestra)
+            return "break"
+        self._annulla_selezione()
+        self._sostituisci_documento(nuovo_documento, selezione["pagina"])
+        self.stato.set("Testo eliminato. Ctrl+Z per annullare.")
+        return "break"
 
     def _imposta_modalita(self, modalita: str, messaggio: bool = True) -> None:
         self._conferma_editor()
@@ -938,12 +1063,30 @@ class EditorPdf:
         indice: int,
         bersaglio: TestoPdf | None = None,
         punto: tuple[float, float] | None = None,
+        riga: RigaPdf | None = None,
+        x_clic: float | None = None,
     ) -> None:
-        """Mostra una casella di testo sovrapposta alla parola (o al punto) scelto."""
+        """Mostra una casella di testo sovrapposta alla riga, alla parola o al punto scelto."""
         self._chiudi_editor()
+        self._annulla_selezione()
         x_pagina, y_pagina, larghezza_pagina, _ = self.disposizione[indice]
         scala = self.scala_pagina
-        if bersaglio is not None:
+        if riga is not None:
+            conteggio: dict[int, int] = {}
+            for carattere in riga.caratteri:
+                conteggio[carattere.stile] = conteggio.get(carattere.stile, 0) + 1
+            stile = riga.stili[max(conteggio, key=conteggio.get)]
+            x = x_pagina + riga.rect.x0 * scala - 3
+            y = y_pagina + riga.rect.y0 * scala - 2
+            font = _font_tk(stile.font_fallback, stile.dimensione * scala)
+            altezza_minima = abs(font[1]) * 1.35 + 4
+            altezza = max(riga.rect.height * scala + 4, altezza_minima)
+            y -= (altezza - (riga.rect.height * scala + 4)) / 2
+            larghezza = max(riga.rect.width + 40, riga.limite_destro - riga.rect.x0) * scala + 6
+            larghezza = min(larghezza, x_pagina + larghezza_pagina - x + 2)
+            colore = _colore_hex(stile.colore)
+            valore = riga.testo
+        elif bersaglio is not None:
             x = x_pagina + bersaglio.rect.x0 * scala - 2
             y = y_pagina + bersaglio.rect.y0 * scala - 2
             font = _font_tk(bersaglio.font_fallback, bersaglio.dimensione * scala)
@@ -979,8 +1122,13 @@ class EditorPdf:
             highlightbackground=COLORE_SELEZIONE,
         )
         campo.insert(0, valore)
-        campo.select_range(0, "end")
-        campo.icursor("end")
+        if riga is not None:
+            # Il cursore va dove si è cliccato; si può selezionare una parte col mouse o con Maiusc.
+            campo.icursor(riga.indice_vicino(x_clic) if x_clic is not None else "end")
+            campo.xview_moveto(0)
+        else:
+            campo.select_range(0, "end")
+            campo.icursor("end")
         identificativo = self.canvas.create_window(
             x,
             y,
@@ -995,6 +1143,7 @@ class EditorPdf:
             "id": identificativo,
             "pagina": indice,
             "bersaglio": bersaglio,
+            "riga": riga,
             "punto": punto,
             "valore_iniziale": valore,
         }
@@ -1008,7 +1157,11 @@ class EditorPdf:
         campo.focus_set()
         self.canvas.delete("evidenzia")
         self._mostra_info_font(bersaglio)
-        self.stato.set("Scrivi il testo direttamente sulla pagina: Invio conferma, Esc annulla.")
+        if riga is not None:
+            self.stato.set("Modifica la riga: il testo dopo le aggiunte scorre a destra. "
+                           "Seleziona una parte per cancellarla o riscriverla. Invio conferma, Esc annulla.")
+        else:
+            self.stato.set("Scrivi il testo direttamente sulla pagina: Invio conferma, Esc annulla.")
 
     def _editor_perde_focus(self, _evento) -> None:
         if self.editor is None or self._editor_occupato:
@@ -1042,11 +1195,15 @@ class EditorPdf:
             editor = self.editor
             valore = editor["campo"].get()
             bersaglio = editor["bersaglio"]
-            if valore == editor["valore_iniziale"] or (bersaglio is None and not valore.strip()):
+            riga = editor["riga"]
+            if valore == editor["valore_iniziale"] or (bersaglio is None and riga is None and not valore.strip()):
                 self._chiudi_editor()
                 return
+            usato_standard = False
             try:
-                if bersaglio is not None:
+                if riga is not None:
+                    nuovo_documento, usato_standard = modifica_riga(self.documento, editor["pagina"], riga, valore)
+                elif bersaglio is not None:
                     nuovo_documento = modifica_testo(self.documento, editor["pagina"], bersaglio, valore)
                 else:
                     nuovo_documento, usato_standard = aggiungi_testo(
@@ -1059,10 +1216,10 @@ class EditorPdf:
 
             self._chiudi_editor()
             self._sostituisci_documento(nuovo_documento, editor["pagina"])
-            if bersaglio is None and usato_standard:
+            if usato_standard:
                 self.stato.set(
-                    "Testo aggiunto. Il font del PDF non contiene tutti questi caratteri: "
-                    "è stato usato il font standard equivalente."
+                    "Fatto. Il font del PDF non contiene tutte le lettere nuove: "
+                    "per quelle parole è stato usato il font standard più simile."
                 )
             else:
                 self.stato.set("Modifica applicata. Usa «Salva copia…» o Ctrl+S per salvare il PDF modificato.")
@@ -1094,6 +1251,7 @@ class EditorPdf:
             self.canvas.delete(f"immagine{indice}")
         self.immagini.clear()
         self.parole.clear()
+        self.righe.clear()
         self.ultimo_testo = None
         self._pianifica_render()
 
@@ -1147,6 +1305,12 @@ class EditorPdf:
         """Ctrl+C: copia negli appunti la parola sotto il mouse e ne prende lo stile per incollarla."""
         if self.editor is not None or self._focus_su_testo(self.finestra.focus_get()):
             return None  # copia normale dentro la casella di testo
+        if self.selezione is not None:
+            testo_copiato = testo_selezionato(self.selezione["righe"])
+            self.finestra.clipboard_clear()
+            self.finestra.clipboard_append(testo_copiato)
+            self.stato.set("Testo selezionato copiato negli appunti.")
+            return "break"
         testo = None
         if self.ultima_posizione is not None:
             testo = self._testo_sotto(*self.ultima_posizione)
