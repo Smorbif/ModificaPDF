@@ -752,6 +752,247 @@ def elimina_caratteri(
 # ---------------------------------------------------------------------------- unione di più PDF
 
 
+def _matrice_raddrizzamento(rotazione: int, box: pymupdf.Rect) -> pymupdf.Matrix:
+    """Matrice (spazio utente PDF, y verso l'alto) che applica la rotazione di visualizzazione."""
+    x0, y0, x1, y1 = box.x0, box.y0, box.x1, box.y1
+    if rotazione == 90:
+        return pymupdf.Matrix(0, -1, 1, 0, -y0, x1)
+    if rotazione == 180:
+        return pymupdf.Matrix(-1, 0, 0, -1, x1, y1)
+    return pymupdf.Matrix(0, 1, -1, 0, y1, -x0)  # 270
+
+
+def _box_pdf(doc: pymupdf.Document, xref: int, chiave: str) -> pymupdf.Rect | None:
+    tipo, valore = doc.xref_get_key(xref, chiave)
+    if tipo != "array":
+        return None
+    try:
+        numeri = [float(v) for v in valore.strip("[]").split()]
+    except ValueError:
+        return None
+    if len(numeri) != 4:
+        return None
+    return pymupdf.Rect(min(numeri[0], numeri[2]), min(numeri[1], numeri[3]),
+                        max(numeri[0], numeri[2]), max(numeri[1], numeri[3]))
+
+
+def _scrivi_box(doc: pymupdf.Document, xref: int, chiave: str, rect: pymupdf.Rect) -> None:
+    doc.xref_set_key(xref, chiave, "[%g %g %g %g]" % (rect.x0, rect.y0, rect.x1, rect.y1))
+
+
+def _nuovo_stream(doc: pymupdf.Document, contenuto: bytes) -> int:
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, contenuto)
+    return xref
+
+
+def raddrizza_pagine(doc: pymupdf.Document) -> int:
+    """Elimina la rotazione (/Rotate) delle pagine incorporandola nel contenuto.
+
+    L'aspetto della pagina resta identico, ma testo estratto, firme, testo aggiunto e
+    aree da cancellare usano finalmente le stesse coordinate che si vedono a schermo.
+    Restituisce il numero di pagine raddrizzate.
+    """
+    raddrizzate = 0
+    for pagina in doc:
+        rotazione = pagina.rotation % 360
+        if rotazione not in (90, 180, 270):
+            continue
+        xref = pagina.xref
+        mediabox = pagina.mediabox
+        # mediabox di PyMuPDF è già in spazio PDF (y verso l'alto) ma può essere ereditato:
+        # lo si riscrive comunque esplicitamente sulla pagina.
+        matrice = _matrice_raddrizzamento(rotazione, mediabox)
+
+        def trasforma(rect: pymupdf.Rect) -> pymupdf.Rect:
+            return (rect * matrice).normalize()
+
+        cropbox = _box_pdf(doc, xref, "CropBox")
+        if cropbox is None:
+            cropbox = pymupdf.Rect(pagina.cropbox.x0, mediabox.y1 - pagina.cropbox.y1,
+                                   pagina.cropbox.x1, mediabox.y1 - pagina.cropbox.y0)
+
+        # Contenuto: "q <matrice> cm ... Q" attorno al contenuto originale (reso bilanciato).
+        pagina.wrap_contents()
+        contenuti = pagina.get_contents()
+        prima = _nuovo_stream(doc, b"q %g %g %g %g %g %g cm\n" % tuple(matrice))
+        dopo = _nuovo_stream(doc, b"\nQ\n")
+        elenco = " ".join(f"{x} 0 R" for x in [prima, *contenuti, dopo])
+        doc.xref_set_key(xref, "Contents", f"[{elenco}]")
+
+        # Annotazioni (link, campi, note…): si spostano con la pagina e l'aspetto ruota con loro.
+        tipo, annotazioni = doc.xref_get_key(xref, "Annots")
+        riferimenti = []
+        if tipo == "array":
+            riferimenti = [int(v) for v in re.findall(r"(\d+) 0 R", annotazioni)]
+        elif tipo == "xref":
+            interno = doc.xref_object(int(annotazioni.split()[0]))
+            riferimenti = [int(v) for v in re.findall(r"(\d+) 0 R", interno)]
+        lineare = pymupdf.Matrix(matrice.a, matrice.b, matrice.c, matrice.d, 0, 0)
+        for annotazione in riferimenti:
+            rect = _box_pdf(doc, annotazione, "Rect")
+            if rect is not None:
+                _scrivi_box(doc, annotazione, "Rect", trasforma(rect))
+            tipo_q, quad = doc.xref_get_key(annotazione, "QuadPoints")
+            if tipo_q == "array":
+                numeri = [float(v) for v in quad.strip("[]").split()]
+                punti = []
+                for i in range(0, len(numeri) - 1, 2):
+                    punto = pymupdf.Point(numeri[i], numeri[i + 1]) * matrice
+                    punti += [punto.x, punto.y]
+                doc.xref_set_key(annotazione, "QuadPoints", "[" + " ".join("%g" % v for v in punti) + "]")
+            for stream in _stream_aspetto(doc, annotazione):
+                tipo_m, valore = doc.xref_get_key(stream, "Matrix")
+                originale = pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+                if tipo_m == "array":
+                    try:
+                        originale = pymupdf.Matrix(*[float(v) for v in valore.strip("[]").split()])
+                    except (TypeError, ValueError):
+                        pass
+                nuova = originale * lineare
+                doc.xref_set_key(stream, "Matrix", "[%g %g %g %g %g %g]" % tuple(nuova))
+
+        _scrivi_box(doc, xref, "MediaBox", trasforma(mediabox))
+        _scrivi_box(doc, xref, "CropBox", trasforma(cropbox))
+        for chiave in ("TrimBox", "BleedBox", "ArtBox"):
+            box = _box_pdf(doc, xref, chiave)
+            if box is not None:
+                _scrivi_box(doc, xref, chiave, trasforma(box))
+        doc.xref_set_key(xref, "Rotate", "0")
+        raddrizzate += 1
+    return raddrizzate
+
+
+def _stream_aspetto(doc: pymupdf.Document, annotazione: int) -> list[int]:
+    """Xref degli stream di aspetto (/AP /N, /D, /R e relativi stati) di un'annotazione."""
+    risultato = []
+    for chiave in ("AP/N", "AP/D", "AP/R"):
+        tipo, valore = doc.xref_get_key(annotazione, chiave)
+        if tipo == "xref":
+            numero = int(valore.split()[0])
+            if doc.xref_is_stream(numero):
+                risultato.append(numero)
+            else:  # dizionario di stati (es. caselle di controllo)
+                risultato += [int(v) for v in re.findall(r"(\d+) 0 R", doc.xref_object(numero))]
+        elif tipo == "dict":
+            risultato += [int(v) for v in re.findall(r"(\d+) 0 R", valore)]
+    return [x for x in risultato if doc.xref_is_stream(x)]
+
+
+# ---------------------------------------------------------------------------- firme grafiche
+
+# Chiave privata scritta sull'immagine della firma: permette di riconoscerla in seguito
+# (anche dopo il salvataggio) per selezionarla, spostarla, ridimensionarla o eliminarla.
+CHIAVE_FIRMA = "EditorPDFFirma"
+
+
+@dataclass(frozen=True)
+class FirmaPdf:
+    xref: int
+    rect: pymupdf.Rect
+
+
+def inserisci_firma(doc: pymupdf.Document, indice_pagina: int, rect: pymupdf.Rect,
+                    immagine: bytes) -> tuple[pymupdf.Document, FirmaPdf]:
+    """Copia del documento con l'immagine della firma inserita (e marcata) nel rettangolo."""
+    copia = _copia_documento(doc)
+    pagina = copia[indice_pagina]
+    xref = pagina.insert_image(rect, stream=immagine, keep_proportion=True, overlay=True)
+    copia.xref_set_key(xref, CHIAVE_FIRMA, "true")
+    firme = [f for f in firme_pagina(copia, indice_pagina) if f.xref == xref]
+    vicina = min(firme, key=lambda f: _distanza_rect(f.rect, rect)) if firme else FirmaPdf(xref, rect)
+    return copia, vicina
+
+
+def _distanza_rect(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+    return abs(a.x0 - b.x0) + abs(a.y0 - b.y0) + abs(a.x1 - b.x1) + abs(a.y1 - b.y1)
+
+
+def _e_firma(doc: pymupdf.Document, xref: int) -> bool:
+    try:
+        return doc.xref_get_key(xref, CHIAVE_FIRMA)[1] == "true"
+    except Exception:
+        return False
+
+
+def _disegni_firme(doc: pymupdf.Document, indice_pagina: int):
+    """Ogni disegno di firma nel contenuto della pagina: (rect, xref, xref contenuto, inizio, fine, nome)."""
+    pagina = doc[indice_pagina]
+    nomi = {}
+    for voce in pagina.get_images(full=True):
+        if voce[9] == 0 and _e_firma(doc, voce[0]):  # solo immagini usate direttamente dalla pagina
+            nomi[voce[7]] = voce[0]
+    if not nomi:
+        return []
+    schema = re.compile(rb"q\s+((?:[-+]?[\d.]+\s+){6})cm\s*/([^\s/<>\[\]()]+)\s+Do\s*Q")
+    trasformazione = pagina.transformation_matrix
+    risultato = []
+    for contenuto in pagina.get_contents():
+        dati = doc.xref_stream(contenuto) or b""
+        for trovato in schema.finditer(dati):
+            nome = trovato.group(2).decode("latin-1")
+            if nome not in nomi:
+                continue
+            try:
+                matrice = pymupdf.Matrix(*[float(v) for v in trovato.group(1).split()])
+            except (TypeError, ValueError):
+                continue
+            rect = (pymupdf.Rect(0, 0, 1, 1) * matrice * trasformazione).normalize()
+            risultato.append((rect, nomi[nome], contenuto, trovato.start(), trovato.end(), nome))
+    return risultato
+
+
+def firme_pagina(doc: pymupdf.Document, indice_pagina: int) -> list[FirmaPdf]:
+    """Firme grafiche inserite dall'editor presenti sulla pagina, con la loro posizione."""
+    return [FirmaPdf(xref, rect) for rect, xref, *_ in _disegni_firme(doc, indice_pagina)]
+
+
+def _immagine_firma(doc: pymupdf.Document, xref: int) -> bytes:
+    """PNG (con trasparenza) dell'immagine di una firma."""
+    pixmap = pymupdf.Pixmap(doc, xref)
+    if not pixmap.alpha:
+        maschera = doc.xref_get_key(xref, "SMask")
+        if maschera[0] == "xref":
+            pixmap = pymupdf.Pixmap(pixmap, pymupdf.Pixmap(doc, int(maschera[1].split()[0])))
+    return pixmap.tobytes("png")
+
+
+def _togli_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf) -> None:
+    """Toglie dal contenuto della pagina il disegno di quella firma (in quella posizione)."""
+    pagina = doc[indice_pagina]
+    disegni = [d for d in _disegni_firme(doc, indice_pagina) if d[1] == firma.xref]
+    if not disegni:
+        raise ValueError("Firma non trovata sulla pagina.")
+    _, _, contenuto, inizio, fine, nome = min(disegni, key=lambda d: _distanza_rect(d[0], firma.rect))
+    dati = doc.xref_stream(contenuto)
+    doc.update_stream(contenuto, dati[:inizio] + dati[fine:])
+    ancora_usata = any(
+        re.search(rb"/" + re.escape(nome.encode("latin-1")) + rb"\s+Do", doc.xref_stream(x) or b"")
+        for x in pagina.get_contents()
+    )
+    if not ancora_usata:
+        try:
+            doc.xref_set_key(pagina.xref, f"Resources/XObject/{nome}", "null")
+        except Exception:
+            pass
+
+
+def elimina_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf) -> pymupdf.Document:
+    copia = _copia_documento(doc)
+    _togli_firma(copia, indice_pagina, firma)
+    return copia
+
+
+def sposta_firma(doc: pymupdf.Document, indice_pagina: int, firma: FirmaPdf,
+                 nuovo_rect: pymupdf.Rect) -> tuple[pymupdf.Document, FirmaPdf]:
+    """Sposta e/o ridimensiona una firma: la toglie e la reinserisce nel nuovo rettangolo."""
+    immagine = _immagine_firma(doc, firma.xref)
+    copia = _copia_documento(doc)
+    _togli_firma(copia, indice_pagina, firma)
+    return inserisci_firma(copia, indice_pagina, nuovo_rect, immagine)
+
+
 def conta_pagine(percorso) -> int:
     """Numero di pagine di un PDF su disco (errore chiaro se non è un PDF valido o è protetto)."""
     with pymupdf.open(percorso) as doc:
