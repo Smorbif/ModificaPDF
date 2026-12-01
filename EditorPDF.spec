@@ -30,4 +30,5 @@ exe = EXE(
     upx=False,
     console=False,
     icon="assets/icona.ico",
+    version="versione_exe.txt",
 )
