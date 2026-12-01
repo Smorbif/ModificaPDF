@@ -2,7 +2,15 @@
 
 Applicazione Windows per aprire e visualizzare un PDF con le pagine in scorrimento continuo, una dopo l'altra, e modificare una parola facendo clic su di essa: la parola diventa una casella di testo direttamente sulla pagina, Invio conferma ed Esc annulla. La modalità **Aggiungi testo** permette di scrivere testo nuovo nel punto cliccato, allo stesso modo. Le modifiche vengono mantenute in memoria finché non salvi una copia.
 
-## Avvio
+## Programma unico (EditorPDF.exe)
+
+Il modo più semplice: scarica **[EditorPDF.exe](https://github.com/Smorbif/ModificaPDF/releases/latest/download/EditorPDF.exe)** e avvialo con un doppio clic. È un unico file con la sua icona: non serve installare Python e puoi metterlo dove vuoi (Desktop, chiavetta…). Viene ricreato automaticamente su GitHub a ogni aggiornamento del progetto.
+
+Al primo avvio Windows SmartScreen potrebbe mostrare «Windows ha protetto il PC», perché l'eseguibile non è firmato digitalmente: clicca **Ulteriori informazioni → Esegui comunque**. Il primo avvio richiede qualche secondo in più.
+
+Per crearlo da solo sul tuo PC avvia `Crea_exe.bat`: al termine trovi `dist\EditorPDF.exe`.
+
+## Avvio da sorgente (con Python)
 
 1. Installa Python 3.10 o successivo.
 2. Avvia `Avvia.bat`: installa PyMuPDF e Pillow se mancano, poi apre l'app.
