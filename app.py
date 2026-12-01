@@ -219,8 +219,12 @@ class EditorPdf:
         riquadro_font = ttk.Frame(self.finestra, style="Info.TFrame", padding=(14, 6))
         riquadro_font.pack(fill="x")
         riga_info = ttk.Frame(riquadro_font, style="Info.TFrame")
-        riga_info.pack(fill="x")
-        ttk.Label(riga_info, text="Testo nel PDF", style="InfoTitolo.TLabel", width=16).pack(side="left")
+        # Le etichette stanno in una colonna a sé, larga quanto la più lunga: così non vengono
+        # mai tagliate o coperte, qualunque sia il carattere del sistema.
+        riquadro_font.columnconfigure(1, weight=1)
+        ttk.Label(riquadro_font, text="Testo nel PDF", style="InfoTitolo.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 14))
+        riga_info.grid(row=0, column=1, sticky="ew")
         self.info_font = tk.StringVar()
         self.info_valori: dict[str, tk.StringVar] = {}
         self.info_vuoto = ttk.Label(riga_info, textvariable=self.info_font, style="Info.TLabel")
@@ -240,8 +244,9 @@ class EditorPdf:
     def _crea_riga_stile(self, contenitore: ttk.Frame) -> None:
         """Controlli per scegliere font, dimensione, stile e colore del testo da aggiungere."""
         self.riga_stile = ttk.Frame(contenitore, style="Info.TFrame")
-        self.riga_stile.pack(fill="x", pady=(6, 0))
-        ttk.Label(self.riga_stile, text="Testo da aggiungere", style="InfoTitolo.TLabel", width=16).pack(side="left")
+        self.riga_stile.grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        ttk.Label(contenitore, text="Testo da aggiungere", style="InfoTitolo.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 14), pady=(6, 0))
 
         self.var_font = tk.StringVar(value="Helvetica")
         self.combo_font = ttk.Combobox(self.riga_stile, textvariable=self.var_font, state="readonly", width=24,
