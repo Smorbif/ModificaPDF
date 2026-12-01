@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-py -m pip show PyMuPDF Pillow >nul 2>&1
+py -m pip show PyMuPDF Pillow sv-ttk >nul 2>&1
 if errorlevel 1 (
     echo Mancano una o piu' dipendenze. Installazione in corso...
     py -m pip install -r requirements.txt

@@ -2,12 +2,14 @@
 # Configurazione PyInstaller: crea un unico file EditorPDF.exe con l'icona dell'app.
 # Uso: py -m PyInstaller --noconfirm EditorPDF.spec   (oppure avvia Crea_exe.bat)
 
+from PyInstaller.utils.hooks import collect_data_files
+
 a = Analysis(
     ["app.py"],
     pathex=[],
     binaries=[],
-    datas=[("assets/icona.ico", "assets"), ("assets/icona.png", "assets")],
-    hiddenimports=["PIL._tkinter_finder"],
+    datas=[("assets/icona.ico", "assets"), ("assets/icona.png", "assets")] + collect_data_files("sv_ttk"),
+    hiddenimports=["PIL._tkinter_finder", "sv_ttk"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["numpy", "matplotlib", "pandas", "scipy", "IPython", "pytest"],
