@@ -1,0 +1,52 @@
+name: Crea EditorPDF.exe
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installa dipendenze
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Crea l'eseguibile
+        run: python -m PyInstaller --noconfirm --clean EditorPDF.spec
+
+      - name: Controlla che il programma si avvii
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\EditorPDF.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "EditorPDF.exe si e' chiuso subito (codice $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "Avvio riuscito; dimensione: $((Get-Item dist\EditorPDF.exe).Length / 1MB) MB"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EditorPDF-windows
+          path: dist/EditorPDF.exe
+
+      - name: Pubblica in «Ultima versione»
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ultima-versione --yes --cleanup-tag || true
+          gh release create ultima-versione dist/EditorPDF.exe \
+            --title "Ultima versione" \
+            --notes "EditorPDF.exe creato automaticamente da main (${GITHUB_SHA::7}). Scaricalo e avvialo con un doppio clic: non serve installare Python." \
+            --target "$GITHUB_SHA" --latest

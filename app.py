@@ -337,7 +337,7 @@ class EditorPdf:
             "In modalità Modifica testo, clicca una parola e riscrivila direttamente sulla pagina:\n"
             "Invio conferma, Esc annulla.\n"
             "Usa Aggiungi testo per inserire testo in un punto della pagina.\n"
-            "Ctrl + rotella del mouse: zoom.   Ctrl+S: salva.\n"
+            "Ctrl + rotella del mouse: zoom.   Ctrl+S: salva.   Ctrl+P: stampa.\n"
             "Le modifiche restano in memoria finché non salvi una copia.",
             font=("Segoe UI", 13),
         )
@@ -1051,8 +1051,35 @@ class EditorPdf:
         self.finestra.destroy()
 
 
+def _percorso_risorsa(nome: str) -> Path:
+    """Percorso di un file in assets/, sia da sorgente sia dentro l'eseguibile PyInstaller."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "assets" / nome
+
+
+def _imposta_icona(finestra: tk.Tk) -> None:
+    try:
+        if sys.platform.startswith("win") and _percorso_risorsa("icona.ico").exists():
+            finestra.iconbitmap(default=str(_percorso_risorsa("icona.ico")))
+        elif _percorso_risorsa("icona.png").exists():
+            icona = tk.PhotoImage(file=str(_percorso_risorsa("icona.png")))
+            finestra.iconphoto(True, icona)
+            finestra._icona = icona  # evita che l'immagine venga liberata
+    except tk.TclError:
+        pass
+
+
 def main() -> None:
+    if sys.platform.startswith("win"):
+        try:
+            # Su Windows l'icona nella barra delle applicazioni è quella dell'app, non di Python.
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ModificaPDF.EditorPDF")
+        except Exception:
+            pass
     finestra = tk.Tk()
+    _imposta_icona(finestra)
     EditorPdf(finestra)
     finestra.mainloop()
 
