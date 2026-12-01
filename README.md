@@ -6,7 +6,14 @@ Applicazione Windows per aprire e visualizzare un PDF con le pagine in scorrimen
 
 Il modo più semplice: scarica **[EditorPDF.exe](https://github.com/Smorbif/ModificaPDF/releases/latest/download/EditorPDF.exe)** e avvialo con un doppio clic. È un unico file con la sua icona: non serve installare Python e puoi metterlo dove vuoi (Desktop, chiavetta…). Viene ricreato automaticamente su GitHub a ogni aggiornamento del progetto.
 
-Al primo avvio Windows SmartScreen potrebbe mostrare «Windows ha protetto il PC», perché l'eseguibile non è firmato digitalmente: clicca **Ulteriori informazioni → Esegui comunque**. Il primo avvio richiede qualche secondo in più.
+Il primo avvio richiede qualche secondo in più.
+
+### Avviso «Windows ha protetto il PC»
+
+Windows SmartScreen mostra questo avviso per i programmi scaricati da Internet che **non sono firmati con un certificato di firma del codice** e che non hanno ancora una «reputazione» (cioè non sono stati scaricati da molte persone). Non significa che il file sia pericoloso.
+
+- **Una volta per tutte, sul tuo PC**: tasto destro su `EditorPDF.exe` → **Proprietà** → in basso spunta **Sblocca** → **OK**. Da quel momento quel file si apre senza avvisi. (In alternativa: **Ulteriori informazioni → Esegui comunque**.) Va rifatto quando scarichi una nuova versione.
+- **Per eliminarlo per tutti** serve firmare l'exe con un certificato di firma del codice («code signing») intestato a te o alla tua azienda. Le strade possibili sono un certificato commerciale (OV/EV, da qualche centinaio di euro l'anno, oggi fornito su chiavetta o in cloud) oppure il servizio di firma di Microsoft in Azure (abbonamento mensile, con verifica dell'identità). Una volta ottenuto, la firma può essere aggiunta automaticamente alla creazione dell'exe su GitHub.
 
 Per crearlo da solo sul tuo PC avvia `Crea_exe.bat`: al termine trovi `dist\EditorPDF.exe`.
 

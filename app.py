@@ -191,6 +191,8 @@ class PannelloPagine:
                 larghezza = round(altezza / rapporto)
             self.posizioni.append((y, larghezza, altezza))
             y += altezza + self.spazio
+        # Fondo dell'area scorrevole: dopo l'ultima miniatura e il suo numero.
+        fine = y + self.margine
         self.selezionata = min(self.selezionata, documento.page_count - 1)
         for indice, (y, larghezza, altezza) in enumerate(self.posizioni):
             x = self.margine + (self.larghezza - larghezza) // 2
@@ -198,9 +200,10 @@ class PannelloPagine:
                                          tags=("cornice", f"cornice{indice}"))
             self.canvas.create_rectangle(x, y, x + larghezza, y + altezza, fill="white", outline="#d0d3d8",
                                          tags=(f"foglio{indice}",))
+            self.canvas.create_rectangle(x, y, x + larghezza, y + altezza, outline="#c9cdd3", tags=("bordo",))
             self.canvas.create_text(self.margine + self.larghezza // 2, y + altezza + 11, text=str(indice + 1),
                                     fill=COLORE_TESTO_SECONDARIO, font=self.editor.font_ui, tags=(f"numero{indice}",))
-        self.canvas.configure(scrollregion=(0, 0, self.larghezza + 2 * self.margine, y))
+        self.canvas.configure(scrollregion=(0, 0, self.larghezza + 2 * self.margine, fine))
         self._evidenzia()
         self._pianifica()
 
@@ -234,6 +237,7 @@ class PannelloPagine:
             self.immagini[indice] = foto
             x = self.margine + (self.larghezza - larghezza) // 2
             self.canvas.create_image(x, y, image=foto, anchor="nw", tags=(f"miniatura{indice}",))
+        self.canvas.tag_raise("bordo")
         self.canvas.tag_raise("indicatore")
 
     def _evidenzia(self) -> None:
@@ -254,8 +258,8 @@ class PannelloPagine:
         y, _, altezza = self.posizioni[self.selezionata]
         alto = self.canvas.canvasy(0)
         visibile = self.canvas.winfo_height()
-        totale = self.posizioni[-1][0] + self.posizioni[-1][2] + self.spazio
-        if y < alto or y + altezza > alto + visibile:
+        totale = self.posizioni[-1][0] + self.posizioni[-1][2] + self.spazio + self.margine
+        if y < alto or y + altezza + self.spazio > alto + visibile:
             self.canvas.yview_moveto(max(0.0, (y - self.margine) / max(1, totale)))
         if scorri:
             self.editor.vai_a_pagina(self.selezionata)

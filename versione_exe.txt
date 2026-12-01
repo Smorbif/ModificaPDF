@@ -1,0 +1,29 @@
+# Informazioni di versione mostrate da Windows in Proprietà > Dettagli di EditorPDF.exe.
+# Usato da EditorPDF.spec (PyInstaller). Aggiorna i numeri a ogni nuova versione.
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 3, 0, 0),
+    prodvers=(1, 3, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '041004B0',
+        [StringStruct('CompanyName', 'ModificaPDF'),
+         StringStruct('FileDescription', 'Editor PDF - modifica, unisci e firma PDF'),
+         StringStruct('FileVersion', '1.3.0.0'),
+         StringStruct('InternalName', 'EditorPDF'),
+         StringStruct('LegalCopyright', 'Progetto ModificaPDF'),
+         StringStruct('OriginalFilename', 'EditorPDF.exe'),
+         StringStruct('ProductName', 'Editor PDF'),
+         StringStruct('ProductVersion', '1.3.0.0')])
+    ]),
+    VarFileInfo([VarStruct('Translation', [0x0410, 1200])])
+  ]
+)
