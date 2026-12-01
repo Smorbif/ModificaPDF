@@ -23,9 +23,14 @@ py app.py
 | Ctrl + O | Apri PDF |
 | Ctrl + S | Salva (la prima volta chiede dove salvare la copia, poi la aggiorna) |
 | Ctrl + Maiusc + S | Salva copia con nome |
+| Ctrl + P | Stampa (sulla stampante predefinita, oppure aprendo il PDF nel visualizzatore) |
+| Tasto destro su un testo | Copia font, dimensione, stile e colore per il testo da aggiungere |
 | Ctrl + E / Ctrl + T | Modalità Modifica testo / Aggiungi testo |
 
-Il riquadro sotto la barra mostra font, dimensione, stile (grassetto/corsivo) e colore del testo sotto il mouse o selezionato.
+Il riquadro sotto la barra ha due righe:
+
+- **Testo nel PDF**: font, dimensione, stile (grassetto/corsivo) e colore del testo sotto il mouse o selezionato.
+- **Testo da aggiungere**: font (Helvetica, Times, Courier o un font copiato dal PDF), dimensione, grassetto, corsivo e colore del testo che inserisci con **Aggiungi testo**. Con **Copia stile dal testo** o con il tasto destro su una parola del PDF lo stile viene copiato da quella parola. Se un font del PDF non contiene tutti i caratteri scritti, viene usato il font standard più simile.
 
 ## Limiti
 
