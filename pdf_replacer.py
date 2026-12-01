@@ -339,25 +339,90 @@ def modifica_testo(
         raise
 
 
+FAMIGLIE_STANDARD = {"Helvetica": "he", "Times": "ti", "Courier": "co"}
+
+
+@dataclass(frozen=True)
+class StileTesto:
+    """Stile del testo da aggiungere: font, dimensione, grassetto/corsivo e colore."""
+
+    famiglia: str = "Helvetica"
+    dimensione: float = 12.0
+    grassetto: bool = False
+    corsivo: bool = False
+    colore: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Font incorporato preso da un testo del PDF (None = font standard della famiglia).
+    fontbuffer: bytes | None = None
+    nome_font: str = ""
+
+    @property
+    def font_standard(self) -> str:
+        """Nome del font standard PDF equivalente (es. "hebo" = Helvetica grassetto)."""
+        prefisso = FAMIGLIE_STANDARD.get(self.famiglia, "he")
+        suffissi = {
+            ("he", False, False): "lv", ("he", True, False): "bo", ("he", False, True): "it", ("he", True, True): "bi",
+            ("ti", False, False): "ro", ("ti", True, False): "bo", ("ti", False, True): "it", ("ti", True, True): "bi",
+            ("co", False, False): "ur", ("co", True, False): "bo", ("co", False, True): "it", ("co", True, True): "bi",
+        }
+        return prefisso + suffissi[(prefisso, self.grassetto, self.corsivo)]
+
+
+def stile_da_testo(testo: TestoPdf) -> StileTesto:
+    """Ricava lo stile di un testo esistente, per scrivere testo nuovo identico."""
+    famiglie = {"he": "Helvetica", "ti": "Times", "co": "Courier"}
+    return StileTesto(
+        famiglia=famiglie.get(testo.font_fallback[:2], "Helvetica"),
+        dimensione=round(testo.dimensione, 1),
+        grassetto=testo.grassetto,
+        corsivo=testo.corsivo,
+        colore=testo.colore,
+        fontbuffer=testo.fontbuffer,
+        nome_font=testo.nome_font,
+    )
+
+
 def aggiungi_testo(
     doc: pymupdf.Document,
     indice_pagina: int,
     punto: tuple[float, float],
     testo: str,
-) -> pymupdf.Document:
-    """Inserisce testo nel punto selezionato della pagina."""
+    stile: StileTesto | None = None,
+) -> tuple[pymupdf.Document, bool]:
+    """Inserisce testo nel punto selezionato con lo stile scelto.
+
+    Restituisce il nuovo documento e True se il font del PDF non conteneva tutti i
+    caratteri ed è stato usato il font standard equivalente.
+    """
+    stile = stile or StileTesto()
     copia = _copia_documento(doc)
     try:
+        usato_standard = False
         if testo.strip():
-            copia[indice_pagina].insert_text(
+            pagina = copia[indice_pagina]
+            fontname = stile.font_standard
+            if stile.fontbuffer:
+                try:
+                    font = _font_da_buffer(stile.fontbuffer)
+                except Exception:
+                    font = None
+                if font is not None and _font_ha_glifi(font, testo):
+                    nome = "ME" + hashlib.md5(stile.fontbuffer).hexdigest()[:10]
+                    try:
+                        pagina.insert_font(fontname=nome, fontbuffer=stile.fontbuffer)
+                        fontname = nome
+                    except Exception:
+                        usato_standard = True
+                else:
+                    usato_standard = True
+            pagina.insert_text(
                 pymupdf.Point(*punto),
                 testo,
-                fontname="helv",
-                fontsize=12,
-                color=(0, 0, 0),
+                fontname=fontname,
+                fontsize=stile.dimensione,
+                color=stile.colore,
                 overlay=True,
             )
-        return copia
+        return copia, usato_standard
     except Exception:
         copia.close()
         raise

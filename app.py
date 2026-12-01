@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 try:
@@ -24,12 +29,19 @@ except ModuleNotFoundError as errore:
     finestra_errore.destroy()
     raise SystemExit(1)
 
-from pdf_replacer import TestoPdf, aggiungi_testo, modifica_testo, parole_testo
+from pdf_replacer import (
+    FAMIGLIE_STANDARD,
+    StileTesto,
+    TestoPdf,
+    aggiungi_testo,
+    modifica_testo,
+    parole_testo,
+    stile_da_testo,
+)
 
 MARGINE_SUPERIORE = 20
 MARGINE_LATERALE = 24
 SPAZIO_TRA_PAGINE = 24
-DIMENSIONE_TESTO_NUOVO = 12
 COLORE_SELEZIONE = "#1687ff"
 COLORE_SFONDO = "#f3f4f6"
 COLORE_BARRA = "#fbfbfc"
@@ -81,6 +93,10 @@ class EditorPdf:
         self.parole: dict[int, list[TestoPdf]] = {}
         self.editor: dict | None = None
         self._editor_occupato = False
+        # Ultimo testo del PDF sotto il mouse o selezionato (per «Copia stile»).
+        self.ultimo_testo: TestoPdf | None = None
+        # Font del PDF copiati con «Copia stile»: etichetta -> stile completo.
+        self.font_documento: dict[str, StileTesto] = {}
         self._render_pianificato = False
 
         self._crea_interfaccia()
@@ -124,6 +140,9 @@ class EditorPdf:
 
         stile.configure("Info.TFrame", background=COLORE_INFO)
         stile.configure("Info.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO_SECONDARIO)
+        stile.configure("InfoTitolo.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO, font=self.font_ui_grassetto)
+        stile.configure("Info.TCheckbutton", background=COLORE_INFO, foreground=COLORE_TESTO, focuscolor=COLORE_INFO)
+        stile.map("Info.TCheckbutton", background=[("active", COLORE_INFO)])
         stile.configure("InfoValore.TLabel", background=COLORE_INFO, foreground=COLORE_TESTO, font=self.font_ui_grassetto)
         stile.configure("Stato.TFrame", background=COLORE_BARRA)
         stile.configure("Stato.TLabel", background=COLORE_BARRA, foreground=COLORE_TESTO_SECONDARIO)
@@ -135,6 +154,8 @@ class EditorPdf:
         menu_file.add_separator()
         menu_file.add_command(label="Salva", accelerator="Ctrl+S", command=self._scorciatoia_salva)
         menu_file.add_command(label="Salva copia con nome…", accelerator="Ctrl+Maiusc+S", command=self._salva_copia)
+        menu_file.add_separator()
+        menu_file.add_command(label="Stampa…", accelerator="Ctrl+P", command=self._stampa)
         menu_file.add_separator()
         menu_file.add_command(label="Esci", command=self._chiudi)
         menu.add_cascade(label="File", menu=menu_file)
@@ -167,6 +188,7 @@ class EditorPdf:
         ttk.Button(barra, text="Apri…", style="Strumento.TButton", command=self._apri_pdf).pack(side="left")
         self.pulsante_salva = ttk.Button(barra, text="Salva", style="Strumento.TButton", command=self._scorciatoia_salva)
         self.pulsante_salva.pack(side="left", padx=(4, 0))
+        ttk.Button(barra, text="Stampa", style="Strumento.TButton", command=self._stampa).pack(side="left", padx=(4, 0))
         separatore()
 
         self.pulsante_modifica = ttk.Button(
@@ -196,10 +218,13 @@ class EditorPdf:
         # Riquadro con le informazioni sul carattere del testo selezionato.
         riquadro_font = ttk.Frame(self.finestra, style="Info.TFrame", padding=(14, 6))
         riquadro_font.pack(fill="x")
+        riga_info = ttk.Frame(riquadro_font, style="Info.TFrame")
+        riga_info.pack(fill="x")
+        ttk.Label(riga_info, text="Testo nel PDF", style="InfoTitolo.TLabel", width=16).pack(side="left")
         self.info_font = tk.StringVar()
         self.info_valori: dict[str, tk.StringVar] = {}
-        self.info_vuoto = ttk.Label(riquadro_font, textvariable=self.info_font, style="Info.TLabel")
-        self.info_campi = ttk.Frame(riquadro_font, style="Info.TFrame")
+        self.info_vuoto = ttk.Label(riga_info, textvariable=self.info_font, style="Info.TLabel")
+        self.info_campi = ttk.Frame(riga_info, style="Info.TFrame")
         for chiave, etichetta in (("font", "Font"), ("dimensione", "Dimensione"), ("stile", "Stile"), ("colore", "Colore")):
             ttk.Label(self.info_campi, text=etichetta, style="Info.TLabel").pack(side="left", padx=(0, 6))
             if chiave == "colore":
@@ -209,7 +234,47 @@ class EditorPdf:
             variabile = tk.StringVar()
             self.info_valori[chiave] = variabile
             ttk.Label(self.info_campi, textvariable=variabile, style="InfoValore.TLabel").pack(side="left", padx=(0, 22))
+        self._crea_riga_stile(riquadro_font)
         tk.Frame(self.finestra, height=1, background=COLORE_BORDO).pack(fill="x")
+
+    def _crea_riga_stile(self, contenitore: ttk.Frame) -> None:
+        """Controlli per scegliere font, dimensione, stile e colore del testo da aggiungere."""
+        self.riga_stile = ttk.Frame(contenitore, style="Info.TFrame")
+        self.riga_stile.pack(fill="x", pady=(6, 0))
+        ttk.Label(self.riga_stile, text="Testo da aggiungere", style="InfoTitolo.TLabel", width=16).pack(side="left")
+
+        self.var_font = tk.StringVar(value="Helvetica")
+        self.combo_font = ttk.Combobox(self.riga_stile, textvariable=self.var_font, state="readonly", width=24,
+                                       values=list(FAMIGLIE_STANDARD))
+        self.combo_font.pack(side="left")
+
+        self.var_dimensione = tk.StringVar(value="12")
+        ttk.Spinbox(self.riga_stile, from_=4, to=144, increment=0.5, width=5,
+                    textvariable=self.var_dimensione).pack(side="left", padx=(8, 2))
+        ttk.Label(self.riga_stile, text="pt", style="Info.TLabel").pack(side="left", padx=(0, 10))
+
+        self.var_grassetto = tk.BooleanVar(value=False)
+        self.var_corsivo = tk.BooleanVar(value=False)
+        self.check_grassetto = ttk.Checkbutton(self.riga_stile, text="Grassetto", variable=self.var_grassetto,
+                                               style="Info.TCheckbutton")
+        self.check_grassetto.pack(side="left", padx=(0, 6))
+        self.check_corsivo = ttk.Checkbutton(self.riga_stile, text="Corsivo", variable=self.var_corsivo,
+                                             style="Info.TCheckbutton")
+        self.check_corsivo.pack(side="left", padx=(0, 10))
+
+        self.colore_nuovo = "#000000"
+        ttk.Label(self.riga_stile, text="Colore", style="Info.TLabel").pack(side="left", padx=(0, 5))
+        self.pulsante_colore = tk.Frame(self.riga_stile, width=22, height=18, background=self.colore_nuovo,
+                                        highlightthickness=1, highlightbackground=COLORE_BORDO, cursor="hand2")
+        self.pulsante_colore.pack(side="left", padx=(0, 14))
+        self.pulsante_colore.bind("<Button-1>", lambda _evento: self._scegli_colore())
+
+        ttk.Button(self.riga_stile, text="Copia stile dal testo", style="Strumento.TButton",
+                   command=self._copia_stile_ultimo).pack(side="left")
+        ttk.Label(self.riga_stile, text="(o tasto destro su un testo)", style="Info.TLabel").pack(side="left", padx=(6, 0))
+
+        for variabile in (self.var_font, self.var_dimensione, self.var_grassetto, self.var_corsivo):
+            variabile.trace_add("write", lambda *_argomenti: self._stile_cambiato())
 
         area = ttk.Frame(self.finestra)
         area.pack(fill="both", expand=True)
@@ -231,6 +296,7 @@ class EditorPdf:
         self.canvas.bind("<MouseWheel>", self._scroll_mouse)
         self.canvas.bind("<Configure>", self._canvas_ridimensionato)
         self.canvas.bind("<Leave>", self._mouse_uscito)
+        self.canvas.bind("<Button-3>", self._copia_stile_clic)
         self.finestra.bind("<Prior>", lambda _evento: self.canvas.yview_scroll(-1, "pages"))
         self.finestra.bind("<Next>", lambda _evento: self.canvas.yview_scroll(1, "pages"))
         for sequenza in ("<Control-s>", "<Control-S>"):
@@ -246,6 +312,8 @@ class EditorPdf:
         for sequenza in ("<Control-o>", "<Control-O>"):
             self.finestra.bind(sequenza, lambda _evento: self._apri_pdf())
         self.finestra.bind("<Control-Shift-S>", lambda _evento: self._salva_copia())
+        for sequenza in ("<Control-p>", "<Control-P>"):
+            self.finestra.bind(sequenza, self._stampa)
         self.finestra.bind("<Control-0>", lambda _evento: self._zoom_adatta())
         for sequenza in ("<Control-e>", "<Control-E>"):
             self.finestra.bind(sequenza, lambda _evento: self._imposta_modalita("modifica"))
@@ -256,7 +324,7 @@ class EditorPdf:
         barra_stato = ttk.Frame(self.finestra, style="Stato.TFrame", padding=(12, 4))
         barra_stato.pack(fill="x", side="bottom", before=area)
         ttk.Label(barra_stato, textvariable=self.stato, style="Stato.TLabel", anchor="w").pack(side="left", fill="x", expand=True)
-        ttk.Label(barra_stato, text="Ctrl+rotella: zoom   ·   Ctrl+S: salva", style="Stato.TLabel").pack(side="right")
+        ttk.Label(barra_stato, text="Ctrl+rotella: zoom   ·   Ctrl+S: salva   ·   Ctrl+P: stampa", style="Stato.TLabel").pack(side="right")
         self._mostra_info_font(None)
 
     def _mostra_istruzioni(self) -> None:
@@ -536,9 +604,10 @@ class EditorPdf:
             testo = self.editor["bersaglio"]
         if testo is None:
             self.info_campi.pack_forget()
-            self.info_font.set("Carattere: passa con il mouse su un testo o selezionalo per vederne font, dimensione e stile.")
+            self.info_font.set("—")
             self.info_vuoto.pack(side="left")
             return
+        self.ultimo_testo = testo
         stile = [nome for nome, attivo in (("Grassetto", testo.grassetto), ("Corsivo", testo.corsivo)) if attivo]
         self.info_valori["font"].set(testo.nome_font or "sconosciuto")
         self.info_valori["dimensione"].set(f"{testo.dimensione:.1f} pt")
@@ -549,6 +618,112 @@ class EditorPdf:
         self.info_vuoto.pack_forget()
         self.info_campi.pack(side="left")
 
+    # ------------------------------------------------------------------ stile del testo da aggiungere
+
+    def _stile_nuovo(self) -> StileTesto:
+        """Legge dai controlli lo stile con cui aggiungere il testo."""
+        try:
+            dimensione = float(self.var_dimensione.get().replace(",", "."))
+        except ValueError:
+            dimensione = 12.0
+        dimensione = min(144.0, max(2.0, dimensione))
+        colore = tuple(int(self.colore_nuovo[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        scelta = self.var_font.get()
+        if scelta in self.font_documento:
+            base = self.font_documento[scelta]
+            return StileTesto(
+                famiglia=base.famiglia, dimensione=dimensione, grassetto=base.grassetto, corsivo=base.corsivo,
+                colore=colore, fontbuffer=base.fontbuffer, nome_font=base.nome_font,
+            )
+        return StileTesto(
+            famiglia=scelta if scelta in FAMIGLIE_STANDARD else "Helvetica",
+            dimensione=dimensione,
+            grassetto=self.var_grassetto.get(),
+            corsivo=self.var_corsivo.get(),
+            colore=colore,
+        )
+
+    def _stile_cambiato(self) -> None:
+        """Aggiorna i controlli e l'anteprima della casella aperta dopo un cambio di stile."""
+        scelta = self.var_font.get()
+        if scelta in self.font_documento:
+            # Un font del PDF ha già il suo peso e la sua inclinazione.
+            base = self.font_documento[scelta]
+            if self.var_grassetto.get() != base.grassetto:
+                self.var_grassetto.set(base.grassetto)
+            if self.var_corsivo.get() != base.corsivo:
+                self.var_corsivo.set(base.corsivo)
+            stato = ["disabled"]
+        else:
+            stato = ["!disabled"]
+        self.check_grassetto.state(stato)
+        self.check_corsivo.state(stato)
+
+        if self.editor is None or self.editor["bersaglio"] is not None:
+            return
+        stile = self._stile_nuovo()
+        dimensione = stile.dimensione * self.scala_pagina
+        colore = _colore_hex(stile.colore)
+        self.editor["campo"].configure(font=_font_tk(stile.font_standard, dimensione), foreground=colore,
+                                       insertbackground=colore)
+        x_pagina, y_pagina, _, _ = self.disposizione[self.editor["pagina"]]
+        punto = self.editor["punto"]
+        self.canvas.coords(self.editor["id"], x_pagina + punto[0] * self.scala_pagina - 2,
+                           y_pagina + punto[1] * self.scala_pagina - dimensione - 2)
+        self.canvas.itemconfigure(self.editor["id"], height=round(dimensione * 1.3 + 4))
+
+    def _scegli_colore(self) -> None:
+        _, colore = colorchooser.askcolor(color=self.colore_nuovo, title="Colore del testo", parent=self.finestra)
+        if colore:
+            self.colore_nuovo = colore
+            self.pulsante_colore.configure(background=colore)
+            self._stile_cambiato()
+
+    def _applica_stile(self, testo: TestoPdf) -> None:
+        """Imposta i controlli con lo stile di un testo del PDF."""
+        stile = stile_da_testo(testo)
+        if stile.fontbuffer and testo.nome_font:
+            etichetta = f"{testo.nome_font} (dal PDF)"
+            self.font_documento[etichetta] = stile
+            self.combo_font.configure(values=list(FAMIGLIE_STANDARD) + list(self.font_documento))
+            self.var_font.set(etichetta)
+        else:
+            self.var_font.set(stile.famiglia)
+            self.var_grassetto.set(stile.grassetto)
+            self.var_corsivo.set(stile.corsivo)
+        dimensione = f"{stile.dimensione:.1f}".rstrip("0").rstrip(".")
+        self.var_dimensione.set(dimensione)
+        self.colore_nuovo = _colore_hex(stile.colore)
+        self.pulsante_colore.configure(background=self.colore_nuovo)
+        self._stile_cambiato()
+        self.stato.set(
+            f"Stile copiato ({testo.nome_font or stile.famiglia}, {dimensione} pt): "
+            "clicca nel punto in cui vuoi aggiungere il testo."
+        )
+
+    def _copia_stile_ultimo(self) -> None:
+        testo = self.editor["bersaglio"] if self.editor and self.editor["bersaglio"] else self.ultimo_testo
+        if testo is None:
+            messagebox.showinfo("Copia stile", "Passa con il mouse o clicca su un testo del PDF, poi riprova.\n"
+                                "In alternativa fai clic con il tasto destro sul testo.")
+            return
+        self._applica_stile(testo)
+        self._imposta_modalita("aggiungi", messaggio=False)
+
+    def _copia_stile_clic(self, evento) -> None:
+        """Tasto destro su un testo: ne copia lo stile e passa ad «Aggiungi testo»."""
+        posizione = self._posizione_pagina(evento)
+        if posizione is None:
+            return
+        testo = self._testo_sotto(*posizione)
+        if testo is None:
+            return
+        self._conferma_editor()
+        if self.editor is not None:
+            return
+        self._applica_stile(testo)
+        self._imposta_modalita("aggiungi", messaggio=False)
+
     def _mouse_uscito(self, _evento) -> None:
         self.canvas.delete("evidenzia")
         self._mostra_info_font(None)
@@ -556,11 +731,21 @@ class EditorPdf:
     def _movimento_mouse(self, evento) -> None:
         posizione = self._posizione_pagina(evento)
         self.canvas.delete("evidenzia")
-        if posizione is None or self.modalita != "modifica":
+        if posizione is None:
             self.canvas.configure(cursor="")
+            self._mostra_info_font(None)
             return
         testo = self._testo_sotto(*posizione)
         self._mostra_info_font(testo)
+        if self.modalita == "aggiungi":
+            self.canvas.configure(cursor="xterm")
+            if testo is not None:
+                # In aggiunta il testo esistente si evidenzia appena: tasto destro ne copia lo stile.
+                self.canvas.create_rectangle(
+                    *self._rettangolo_canvas(posizione[0], testo.rect),
+                    outline=COLORE_SELEZIONE, width=1, dash=(3, 2), tags="evidenzia",
+                )
+            return
         if testo is None:
             self.canvas.configure(cursor="")
             return
@@ -588,16 +773,18 @@ class EditorPdf:
         if testo is not None:
             self._apri_editor(indice, bersaglio=testo)
 
-    def _imposta_modalita(self, modalita: str) -> None:
+    def _imposta_modalita(self, modalita: str, messaggio: bool = True) -> None:
         self._conferma_editor()
         self.modalita = modalita
         self.modalita_var.set(modalita)
         self.pulsante_modifica.configure(style="Attivo.TButton" if modalita == "modifica" else "Strumento.TButton")
         self.pulsante_aggiungi.configure(style="Attivo.TButton" if modalita == "aggiungi" else "Strumento.TButton")
+        if not messaggio:
+            return
         if modalita == "modifica":
-            self.stato.set("Clicca sulla parola da modificare.")
+            self.stato.set("Clicca sulla parola da modificare. Tasto destro su un testo per copiarne lo stile.")
         else:
-            self.stato.set("Clicca nel punto della pagina in cui vuoi aggiungere testo.")
+            self.stato.set("Scegli font, dimensione e colore qui sopra, poi clicca nel punto in cui aggiungere testo.")
 
     # ------------------------------------------------------------------ editor sulla pagina
 
@@ -624,13 +811,14 @@ class EditorPdf:
             colore = _colore_hex(bersaglio.colore)
             valore = bersaglio.testo
         else:
-            dimensione = DIMENSIONE_TESTO_NUOVO * scala
+            stile_nuovo = self._stile_nuovo()
+            dimensione = stile_nuovo.dimensione * scala
             x = x_pagina + punto[0] * scala - 2
             y = y_pagina + punto[1] * scala - dimensione - 2
             altezza = dimensione * 1.3 + 4
-            larghezza = max(80, min(260 * scala, x_pagina + larghezza_pagina - x - 8))
-            font = _font_tk("helv", dimensione)
-            colore = "#000000"
+            larghezza = max(80, min(max(260, dimensione * 14) * scala, x_pagina + larghezza_pagina - x - 8))
+            font = _font_tk(stile_nuovo.font_standard, dimensione)
+            colore = _colore_hex(stile_nuovo.colore)
             valore = ""
 
         campo = tk.Entry(
@@ -687,6 +875,9 @@ class EditorPdf:
         if focus is None:
             # La finestra ha perso il focus (es. cambio applicazione): la casella resta aperta.
             return
+        if str(focus).startswith(str(self.riga_stile)):
+            # Si sta cambiando lo stile del testo da aggiungere: la casella resta aperta.
+            return
         self._conferma_editor()
 
     def _chiudi_editor(self) -> None:
@@ -713,7 +904,9 @@ class EditorPdf:
                 if bersaglio is not None:
                     nuovo_documento = modifica_testo(self.documento, editor["pagina"], bersaglio, valore)
                 else:
-                    nuovo_documento = aggiungi_testo(self.documento, editor["pagina"], editor["punto"], valore)
+                    nuovo_documento, usato_standard = aggiungi_testo(
+                        self.documento, editor["pagina"], editor["punto"], valore, self._stile_nuovo()
+                    )
             except Exception as errore:
                 messagebox.showerror("Modifica non applicata", str(errore), parent=self.finestra)
                 editor["campo"].focus_set()
@@ -724,7 +917,13 @@ class EditorPdf:
             self.modificato = True
             self._chiudi_editor()
             self._invalida_pagina(editor["pagina"])
-            self.stato.set("Modifica applicata. Usa «Salva copia…» per creare il PDF modificato.")
+            if bersaglio is None and usato_standard:
+                self.stato.set(
+                    "Testo aggiunto. Il font del PDF non contiene tutti questi caratteri: "
+                    "è stato usato il font standard equivalente."
+                )
+            else:
+                self.stato.set("Modifica applicata. Usa «Salva copia…» o Ctrl+S per salvare il PDF modificato.")
         finally:
             self._editor_occupato = False
 
@@ -783,6 +982,65 @@ class EditorPdf:
         ):
             return
         self._scrivi_pdf(destinazione)
+
+    def _stampa(self, _evento=None) -> str:
+        """Stampa il documento così com'è in memoria, modifiche comprese."""
+        self._conferma_editor()
+        if self.editor is not None:
+            return "break"
+        if self.documento is None or self.percorso_originale is None:
+            messagebox.showinfo("Nessun PDF", "Apri prima un PDF.")
+            return "break"
+        scelta = messagebox.askyesnocancel(
+            "Stampa",
+            "Vuoi stampare subito sulla stampante predefinita?\n\n"
+            "Sì: stampa sulla stampante predefinita.\n"
+            "No: apri il PDF nel visualizzatore per scegliere stampante e opzioni.",
+            parent=self.finestra,
+        )
+        if scelta is None:
+            return "break"
+        cartella = Path(tempfile.gettempdir()) / "EditorPDF"
+        cartella.mkdir(exist_ok=True)
+        percorso = cartella / f"{self.percorso_originale.stem}_stampa.pdf"
+        try:
+            self.documento.save(str(percorso), garbage=3, deflate=True)
+        except Exception as errore:
+            messagebox.showerror("Stampa non riuscita", f"Impossibile preparare il file da stampare:\n{errore}")
+            return "break"
+        try:
+            if scelta:
+                self._invia_in_stampa(percorso)
+                self.stato.set("Documento inviato alla stampante predefinita.")
+            else:
+                self._apri_con_sistema(percorso)
+                self.stato.set("PDF aperto nel visualizzatore: stampa da lì con Ctrl+P.")
+        except (OSError, subprocess.SubprocessError):
+            # Il programma PDF predefinito (es. Edge) non supporta la stampa diretta: lo si apre.
+            try:
+                self._apri_con_sistema(percorso)
+                self.stato.set("Stampa diretta non disponibile: PDF aperto nel visualizzatore, stampa da lì con Ctrl+P.")
+            except OSError as errore:
+                messagebox.showerror("Stampa non riuscita", str(errore))
+        return "break"
+
+    @staticmethod
+    def _invia_in_stampa(percorso: Path) -> None:
+        if sys.platform.startswith("win"):
+            os.startfile(str(percorso), "print")  # type: ignore[attr-defined]
+        elif shutil.which("lp"):
+            subprocess.run(["lp", str(percorso)], check=True)
+        else:
+            raise OSError("Comando di stampa non disponibile.")
+
+    @staticmethod
+    def _apri_con_sistema(percorso: Path) -> None:
+        if sys.platform.startswith("win"):
+            os.startfile(str(percorso))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(percorso)])
+        else:
+            subprocess.Popen(["xdg-open", str(percorso)])
 
     def _chiudi(self) -> None:
         if not self._chiedi_di_scartare():
