@@ -35,6 +35,7 @@ py app.py
 | Ctrl + C | Copia il testo selezionato (o la parola sotto il mouse, con il suo stile) |
 | Ctrl + V | Incolla il testo degli appunti nel punto del mouse |
 | Trascina col mouse, poi Canc | Seleziona una porzione di testo (anche su più righe) e la elimina |
+| Ctrl + U | Unisci due o più PDF in uno |
 | Ctrl + P | Stampa (sulla stampante predefinita, oppure aprendo il PDF nel visualizzatore) |
 | Tasto destro su un testo | Copia font, dimensione, stile e colore per il testo da aggiungere |
 | Ctrl + E / Ctrl + T | Modalità Modifica testo / Aggiungi testo |
@@ -43,6 +44,11 @@ Il riquadro sotto la barra ha due righe:
 
 - **Testo nel PDF**: font, dimensione, stile (grassetto/corsivo) e colore del testo sotto il mouse o selezionato.
 - **Testo da aggiungere**: font (Helvetica, Times, Courier o un font copiato dal PDF), dimensione, grassetto, corsivo e colore del testo che inserisci con **Aggiungi testo**. Con **Copia stile dal testo** o con il tasto destro su una parola del PDF lo stile viene copiato da quella parola. Se un font del PDF non contiene tutti i caratteri scritti, viene usato il font standard più simile.
+
+## Unire PDF e riordinare le pagine
+
+- **Unisci** (o Ctrl+U) apre una finestra in cui aggiungere due o più PDF e metterli in ordine con *Sposta su* / *Sposta giù*. Il PDF già aperto, con le sue modifiche, è incluso. Il risultato si apre nell'editor come «PDF_unito.pdf»: puoi modificarlo e poi salvarlo con Ctrl+S.
+- Il pannello **Pagine** a sinistra mostra le miniature: clic per andare a una pagina, trascinala sopra o sotto le altre per spostarla (oppure usa ↑ / ↓), cestino per eliminarla. Funziona anche con i PDF uniti; ogni operazione si annulla con Ctrl+Z.
 
 ## Limiti
 

@@ -100,13 +100,33 @@ def _disegna(nome: str, d: ImageDraw.ImageDraw, colore, spessore: int, scala: in
         punti = [(x(12), 20)] + punti + [(x(22), 48)]
         _linee(d, punti, colore, spessore, scala)
         _linee(d, [(x(22), 10), (x(12), 20), (x(22), 30)], colore, spessore, scala)
+    elif nome == "unisci":
+        # Due pagine sovrapposte con un «+»: unire più PDF.
+        _rettangolo(d, 8, 6, 38, 42, colore, spessore, scala, raggio=4)
+        d.rounded_rectangle([24 * scala, 20 * scala, 56 * scala, 58 * scala], radius=4 * scala,
+                            fill=(250, 250, 250, 255), outline=colore, width=spessore)
+        _linee(d, [(40, 31), (40, 47)], colore, spessore, scala)
+        _linee(d, [(32, 39), (48, 39)], colore, spessore, scala)
+    elif nome == "su":
+        _linee(d, [(16, 38), (32, 22), (48, 38)], colore, spessore, scala)
+    elif nome == "giu":
+        _linee(d, [(16, 26), (32, 42), (48, 26)], colore, spessore, scala)
+    elif nome == "rimuovi":
+        _linee(d, [(18, 18), (46, 46)], colore, spessore, scala)
+        _linee(d, [(46, 18), (18, 46)], colore, spessore, scala)
+    elif nome == "elimina":
+        _linee(d, [(8, 16), (56, 16)], colore, spessore, scala)
+        _linee(d, [(24, 16), (24, 8), (40, 8), (40, 16)], colore, spessore, scala)
+        _linee(d, [(14, 16), (18, 56), (46, 56), (50, 16)], colore, spessore, scala)
+        _linee(d, [(27, 26), (27, 46)], colore, spessore, scala)
+        _linee(d, [(37, 26), (37, 46)], colore, spessore, scala)
     elif nome == "colore":
         d.ellipse([8 * scala, 8 * scala, 56 * scala, 56 * scala], outline=colore, width=spessore)
     else:
         raise ValueError(f"Icona sconosciuta: {nome}")
 
 
-NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile", "annulla", "ripeti")
+NOMI = ("apri", "salva", "stampa", "modifica", "aggiungi", "zoom_piu", "zoom_meno", "adatta", "altro", "copia_stile", "annulla", "ripeti", "unisci", "su", "giu", "rimuovi", "elimina")
 
 
 def crea_icona(nome: str, lato: int, colore: str = "#1f2328", spessore_px: float = 1.6) -> Image.Image:
